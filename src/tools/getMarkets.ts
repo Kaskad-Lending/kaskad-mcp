@@ -1,125 +1,96 @@
+import { verifyStoredUsdBase } from "../igra-consumer.js";
 import { CONTRACTS, TOKEN_SYMBOLS, TOKENS, DEAD_POOL_ADDRESSES } from "../contracts.js";
-import { getBlockNumber, safeCall } from "../rpc.js";
+import { CHAIN_ID, NETWORK_LABEL, IS_TESTNET, RPC_URL } from "../config.js";
+import { getBlockNumber } from "../rpc.js";
 import { PoolContract, OracleContract, ERC20Contract } from "../typed-contracts.js";
+import { freshIgraUpdates } from "../igra-prices.js";
+import { ReadGap, readField, readError, tokenUnits, usdValue } from "../read-state.js";
 
-// currentLiquidityRate / variableBorrowRate from getReserveData are already annual rates in RAY (1e27)
-// APY% = rate / 1e25  (i.e. rate / 1e27 * 100)
 const RAY_PERCENT = 10n ** 25n;
-
 export interface MarketData {
-  asset: string;
-  address: string;
-  supplyAPY: number;
-  borrowAPY: number;
-  totalSupplyUSD: number;
-  totalBorrowUSD: number;
-  utilizationRate: number;
-  liquidityAvailableUSD: number;
+  asset: string; address: string; status: "available" | "partial"; gaps: ReadGap[];
+  decimals: number | null; supplyAPY: number | null; borrowAPY: number | null;
+  totalSupplyTokens: number | null; totalBorrowTokens: number | null;
+  liquidityAvailableTokens: number | null; priceUSD: number | null;
+  priceSource: "fresh-signed" | "stored" | "unavailable"; priceTimestamp: string | null;
+  signedPriceError: string | null;
+  totalSupplyUSD: number | null; totalBorrowUSD: number | null;
+  utilizationRate: number | null; liquidityAvailableUSD: number | null;
+  reserveFactor: number | null; reserveFactorBps: number | null;
 }
-
 export interface MarketsResult {
-  protocol: string;
-  network: string;
-  chainId: number;
-  blockNumber: number;
+  protocol: string; network: string; chainId: number; isTestnet?: boolean; apyWarning?: string; blockNumber: number;
+  status: "available" | "partial";
+  oracle: { status: "available" | "partial" | "unavailable"; reason: string | null };
   markets: MarketData[];
 }
-
-/** Convert annual ray rate → APY percentage (e.g. 47.66)
- *  currentLiquidityRate is already annual in RAY units → divide by 1e25 to get %
- */
-export function rayToAPY(rateBig: bigint): number {
-  return Number((rateBig * 10_000n) / RAY_PERCENT) / 10_000;
-}
-
-/** Convert base units price (8 decimals from Aave oracle) + token amount → USD */
+export function rayToAPY(rateBig: bigint): number { return Number((rateBig * 10_000n) / RAY_PERCENT) / 10_000; }
 export function toUSD(amount: bigint, price: bigint, decimals: number): number {
-  // price has 8 decimals (Aave oracle base currency = USD with 8 dec)
-  // amount has `decimals` decimals
-  // result = amount * price / (10^decimals * 10^8)
-  const denom = 10n ** BigInt(decimals) * 10n ** 8n;
-  return Number((amount * price * 1_000_000n) / denom) / 1_000_000;
+  return Number((amount * price * 1_000_000n) / (10n ** BigInt(decimals) * 10n ** 8n)) / 1_000_000;
 }
-
 const pool = new PoolContract(CONTRACTS.poolProxy);
 const oracle = new OracleContract(CONTRACTS.priceOracle);
 
-export async function getMarkets(): Promise<MarketsResult | { error: string; rpc: string }> {
-  return safeCall(async () => {
-    const blockNumber = await getBlockNumber();
-
-    const allAddresses = await pool.getReservesList();
-
-    // Filter to active whitelisted tokens only (excludes stale reserves from prior testnet deploys)
-    const ACTIVE_ADDRESSES = new Set(Object.values(TOKENS).map(a => a.toLowerCase()));
-    const addresses = allAddresses.filter(
-      a => ACTIVE_ADDRESSES.has(a.toLowerCase()) && !DEAD_POOL_ADDRESSES.has(a.toLowerCase())
-    );
-
-    const priceList = await oracle.getAssetsPrices(addresses);
-
-    const markets: MarketData[] = [];
-
-    for (let i = 0; i < addresses.length; i++) {
-      const addr = addresses[i];
-      const price = priceList[i] ?? 0n;
-
-      let rd;
-      try {
-        rd = await pool.getReserveData(addr);
-      } catch {
-        continue;
-      }
-
-      const liquidityRate = rd.currentLiquidityRate ?? 0n;
-      const varBorrowRate = rd.currentVariableBorrowRate ?? 0n;
-
-      // Fetch actual decimals from underlying token (USDC=6, WBTC=8, others=18)
-      const erc20 = new ERC20Contract(addr);
-      let decimals = 18;
-      try {
-        decimals = await erc20.decimals();
-      } catch { /* default 18 */ }
-
-      const aToken = new ERC20Contract(rd.aTokenAddress);
-      const varDebtToken = new ERC20Contract(rd.variableDebtTokenAddress);
-
-      let totalATokens = 0n;
-      let totalVarDebt = 0n;
-
-      try { totalATokens = await aToken.totalSupply(); } catch { /* ignore */ }
-      try { totalVarDebt = await varDebtToken.totalSupply(); } catch { /* ignore */ }
-
-      const totalSupplyUSD = toUSD(totalATokens, price, decimals);
-      const totalBorrowUSD = toUSD(totalVarDebt, price, decimals);
-      const liquidity = totalATokens > totalVarDebt ? totalATokens - totalVarDebt : 0n;
-      const liquidityAvailableUSD = toUSD(liquidity, price, decimals);
-      const utilizationRate = totalSupplyUSD > 0
-        ? Math.min(totalBorrowUSD / totalSupplyUSD, 1)
-        : 0;
-
-      const symbol = TOKEN_SYMBOLS[addr.toLowerCase()] ?? addr.slice(0, 8);
-
-      markets.push({
-        asset: symbol,
-        address: addr,
-        supplyAPY: rayToAPY(liquidityRate),
-        borrowAPY: rayToAPY(varBorrowRate),
-        totalSupplyUSD: Math.round(totalSupplyUSD * 100) / 100,
-        totalBorrowUSD: Math.round(totalBorrowUSD * 100) / 100,
-        utilizationRate: Math.round(utilizationRate * 10_000) / 10_000,
-        liquidityAvailableUSD: Math.round(liquidityAvailableUSD * 100) / 100,
-      });
-    }
-
+export async function getMarkets(): Promise<MarketsResult | { error: string; rpc: string; detail?: string }> {
+  let blockNumber: number;
+  let addresses: string[];
+  try {
+    blockNumber = await getBlockNumber();
+    const active = new Set(Object.values(TOKENS).map(address => address.toLowerCase()));
+    addresses = (await pool.getReservesList()).filter(address => active.has(address.toLowerCase()) && !DEAD_POOL_ADDRESSES.has(address.toLowerCase()));
+  } catch (error) {
+    return { error: "Market enumeration failed before pricing", rpc: RPC_URL, detail: readError(error).reason };
+  }
+  const fresh = await freshIgraUpdates(addresses);
+  const baseCheck = verifyStoredUsdBase().then(() => null, error => readError(error));
+  const markets = await Promise.all(addresses.map(async (address): Promise<MarketData> => {
+    const gaps: ReadGap[] = [];
+    const accepted = fresh.consumerPrices?.get(address.toLowerCase());
+    const update = accepted === undefined ? undefined : fresh.updates.get(address.toLowerCase());
+    const price = accepted ?? await readField("priceUSD", gaps, async () => {
+      const baseError = await baseCheck;
+      if (baseError) throw new Error(baseError.reason);
+      const value = await oracle.getAssetPrice(address);
+      if (value <= 0n) throw new Error("Oracle returned non-positive price");
+      return value;
+    });
+    const priceUSD = price === null ? null : Number(price) / 1e8;
+    const reserve = await readField("reserve", gaps, () => pool.getReserveData(address));
+    const decimals = await readField("decimals", gaps, async () => {
+      const value = await new ERC20Contract(address).decimals();
+      if (!Number.isInteger(value) || value < 0 || value > 255) throw new Error("Invalid token decimals");
+      return value;
+    });
+    const supplied = reserve === null ? null : await readField("totalSupplyTokens", gaps, () => new ERC20Contract(reserve.aTokenAddress).totalSupply());
+    const borrowed = reserve === null ? null : await readField("totalBorrowTokens", gaps, () => new ERC20Contract(reserve.variableDebtTokenAddress).totalSupply());
+    const available = supplied === null || borrowed === null ? null : supplied > borrowed ? supplied - borrowed : 0n;
+    const totalSupplyTokens = tokenUnits(supplied, decimals);
+    const totalBorrowTokens = tokenUnits(borrowed, decimals);
+    const liquidityAvailableTokens = tokenUnits(available, decimals);
+    const reserveFactorBps = reserve === null ? null : Number((reserve.configuration.data >> 64n) & 0xFFFFn);
     return {
-      protocol: "Kaskad Protocol",
-      network: "Igra Galleon Testnet",
-      chainId: 38836,
-      isTestnet: true,
-      apyWarning: "Testnet environment — APY figures reflect real on-chain IRM state but testnet liquidity/utilization is not representative of mainnet. KSKD and IGRA use static oracle prices (no live market data pre-TGE). Treat as indicative only.",
-      blockNumber,
-      markets,
+      asset: TOKEN_SYMBOLS[address.toLowerCase()] ?? address, address,
+      status: gaps.length ? "partial" : "available", gaps, decimals,
+      supplyAPY: reserve === null ? null : rayToAPY(reserve.currentLiquidityRate),
+      borrowAPY: reserve === null ? null : rayToAPY(reserve.currentVariableBorrowRate),
+      totalSupplyTokens, totalBorrowTokens, liquidityAvailableTokens, priceUSD,
+      priceSource: update ? "fresh-signed" : price === null ? "unavailable" : "stored",
+      priceTimestamp: update ? new Date(Number(update.timestamp) * 1000).toISOString() : null,
+      signedPriceError: fresh.errors.get(address.toLowerCase()) ?? null,
+      totalSupplyUSD: usdValue(totalSupplyTokens, priceUSD), totalBorrowUSD: usdValue(totalBorrowTokens, priceUSD),
+      liquidityAvailableUSD: usdValue(liquidityAvailableTokens, priceUSD),
+      utilizationRate: supplied === null || borrowed === null ? null : supplied > 0n ? Number(borrowed * 1_000_000n / supplied) / 1_000_000 : 0,
+      reserveFactor: reserveFactorBps === null ? null : reserveFactorBps / 100, reserveFactorBps,
     };
-  });
+  }));
+  // Retain asset identity through filtering: a failure in reserve N must name reserve N.
+  const failures = markets.filter(market => market.priceUSD === null);
+  const oracleStatus = !markets.length || failures.length === markets.length ? "unavailable" : failures.length ? "partial" : "available";
+  return {
+    protocol: "Kaskad Protocol", network: NETWORK_LABEL, chainId: CHAIN_ID, isTestnet: IS_TESTNET, blockNumber,
+    ...(IS_TESTNET && { apyWarning: "Testnet environment — APY figures reflect real on-chain IRM state but testnet liquidity/utilization is not representative of mainnet. KSKD and IGRA use static oracle prices (no live market data pre-TGE). Treat as indicative only." }),
+    status: !markets.length || markets.some(market => market.status === "partial") ? "partial" : "available",
+    oracle: { status: oracleStatus, reason: !markets.length ? "No active reserves" : failures.length ? failures.map(m => m.asset + " (" + m.address + "): " + m.gaps.filter(g => g.field === "priceUSD").map(g => g.reason).join("; ")).join("; ") : null },
+    markets,
+  };
 }

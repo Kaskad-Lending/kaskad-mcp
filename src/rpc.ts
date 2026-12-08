@@ -1,5 +1,6 @@
+import { readError } from "./read-state.js";
 import { AbiCoder, Interface, InterfaceAbi } from "ethers";
-import { RPC_URL, NETWORK } from "./contracts.js";
+import { RPC_URL } from "./contracts.js";
 
 let _reqId = 1;
 
@@ -23,8 +24,13 @@ export async function rpcCall(method: string, params: unknown[]): Promise<unknow
     throw new Error(`RPC HTTP ${res.status}: ${await res.text()}`);
   }
 
-  const json = (await res.json()) as { result?: unknown; error?: { message: string } };
-  if (json.error) throw new Error(`RPC error: ${json.error.message}`);
+  const json = (await res.json()) as { result?: unknown; error?: { message: string; data?: string; code?: number } };
+  if (json.error) {
+    const error = new Error(`RPC error: ${json.error.message}`) as Error & { data?: string; code?: number };
+    error.data = json.error.data;
+    error.code = json.error.code;
+    throw error;
+  }
   return json.result;
 }
 
@@ -65,15 +71,17 @@ export async function callFunction(
   return iface.decodeFunctionResult(funcName, result) as unknown[];
 }
 
-/** Wrap any on-chain call with RPC-down error handling */
+/** Preserve read failures without misdiagnosing contract reverts as RPC outages. */
 export async function safeCall<T>(
   fn: () => Promise<T>
-): Promise<T | { error: string; rpc: string }> {
+): Promise<T | { error: string; rpc: string; detail: string; data?: string }> {
   try {
     return await fn();
   } catch (err) {
     return {
-      error: NETWORK === "mainnet" ? "Igra mainnet RPC unavailable" : "Igra testnet RPC unavailable",
+      error: "On-chain read failed",
+      detail: readError(err).reason,
+      ...(readError(err).data ? { data: readError(err).data } : {}),
       rpc: RPC_URL,
     };
   }

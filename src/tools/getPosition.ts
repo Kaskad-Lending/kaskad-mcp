@@ -1,43 +1,92 @@
-import { CONTRACTS, TOKEN_SYMBOLS, DEAD_POOL_ADDRESSES } from "../contracts.js";
+import { verifyStoredUsdBase } from "../igra-consumer.js";
+import { CONTRACTS, TOKEN_SYMBOLS, DEAD_POOL_ADDRESSES, TOKENS } from "../contracts.js";
+import { CHAIN_ID, RPC_URL } from "../config.js";
 import { getMarkets } from "./getMarkets.js";
 import { getUserRewards } from "./getTokenomics.js";
 import { safeCall } from "../rpc.js";
-import { isAddress } from "ethers";
+import { ethers, isAddress } from "ethers";
 import { PoolContract, OracleContract, ERC20Contract } from "../typed-contracts.js";
+
+import { freshIgraUpdates } from "../igra-prices.js";
+import { ReadGap, readField, tokenUnits, usdValue } from "../read-state.js";
 
 const WAD = 10n ** 18n;
 const BASE_DECIMALS = 8; // Aave oracle: base currency USD with 8 decimals
 
+const FRESH_WRAPPER_ABI = ["error ResultData(bytes data)", "function getUserAccountData((bytes32 assetId,uint256 price,uint256 timestamp,uint8 numSources,bytes32 sourcesHash,bytes signature)[] prices,address provider,address user)"];
+function freshRevertData(error: unknown): string | null {
+  const e = error as { data?: unknown; info?: { error?: { data?: unknown } } };
+  return typeof e?.data === "string" ? e.data : typeof e?.info?.error?.data === "string" ? e.info.error.data : null;
+}
+async function freshIgraAccountData(user: string, addresses: string[]) {
+  const fresh = await freshIgraUpdates(addresses);
+  const updates = [...fresh.updates.values()];
+  if (updates.length !== addresses.length || fresh.consumerPrices.size !== addresses.length) throw new Error("Fresh signed Igra prices unavailable for one or more reserves");
+  const provider = new ethers.JsonRpcProvider(RPC_URL);
+  const iface = new ethers.Interface(FRESH_WRAPPER_ABI);
+  const call = iface.encodeFunctionData("getUserAccountData", [updates.map((u) => [u.assetId, u.price, u.timestamp, u.numSources, u.sourcesHash, u.signature]), CONTRACTS.poolAddressesProvider, user]);
+  let values: bigint[];
+  try {
+    await provider.call({ to: CONTRACTS.uiDataProviderWrapper, data: call });
+    throw new Error("Igra wrapper returned normally instead of ResultData");
+  } catch (error) {
+    const raw = freshRevertData(error);
+    if (!raw) throw error;
+    const parsed = iface.parseError(raw);
+    if (!parsed || parsed.name !== "ResultData") {
+      throw new Error("Igra wrapper price read failed: " + raw.slice(0, 10));
+    }
+    values = ethers.AbiCoder.defaultAbiCoder().decode(
+      ["uint256", "uint256", "uint256", "uint256", "uint256", "uint256"],
+      String(parsed.args[0]),
+    ) as unknown as bigint[];
+  } finally {
+    provider.destroy();
+  }
+  return {
+    accountData: {
+      totalCollateralBase: values[0], totalDebtBase: values[1], availableBorrowsBase: values[2],
+      currentLiquidationThreshold: values[3], ltv: values[4], healthFactor: values[5],
+    },
+    prices: fresh.consumerPrices,
+  };
+}
+
+
 interface PositionEntry {
   asset: string;
   address: string;
-  supplied: number;
-  borrowed: number;
-  suppliedUSD: number;
-  borrowedUSD: number;
+  supplied: number | null;
+  borrowed: number | null;
+  suppliedUSD: number | null;
+  borrowedUSD: number | null;
+  gaps: ReadGap[];
 }
 
 interface PositionResult {
+  status: "available" | "partial";
+  gaps: ReadGap[];
+  accountPriceSource: "fresh-signed" | "stored" | "unavailable";
   address: string;
-  totalCollateralUSD: number;
-  totalDebtUSD: number;
-  availableBorrowsUSD: number;
-  healthFactor: number | string;
-  ltv: number;
-  liquidationThreshold: number;
-  avgSupplyAPY: number;
-  netPositionAPY: number;
-  netPositionAPYWithEmissions: number;
-  pendingKSKDRewards: number;
-  kskdPriceUSD: number;
+  totalCollateralUSD: number | null;
+  totalDebtUSD: number | null;
+  availableBorrowsUSD: number | null;
+  healthFactor: number | string | null;
+  ltv: number | null;
+  liquidationThreshold: number | null;
+  avgSupplyAPY: number | null;
+  netPositionAPY: number | null;
+  netPositionAPYWithEmissions: number | null;
+  pendingKSKDRewards: number | null;
+  kskdPriceUSD: number | null;
   eligibility: {
-    isSupplierEligible: boolean;
-    isBorrowerEligible: boolean;
+    isSupplierEligible: boolean | null;
+    isBorrowerEligible: boolean | null;
     supplierEligibleSince: string | null;
     borrowerEligibleSince: string | null;
     supplierUptimeThresholdPct: string;
     borrowerUptimeThresholdPct: string;
-    currentEpoch: number;
+    currentEpoch: number | null;
     note: string;
   };
   positions: PositionEntry[];
@@ -66,85 +115,54 @@ export async function getPosition(
   }
 
   return safeCall(async () => {
-    const accountData = await pool.getUserAccountData(userAddress);
-
     const addresses = await pool.getReservesList();
-    const priceList = await oracle.getAssetsPrices(addresses);
-
+    const gaps: ReadGap[] = [];
+    const activeAddresses = addresses.filter(a => !DEAD_POOL_ADDRESSES.has(a.toLowerCase()));
+    const fresh = CHAIN_ID === 38833
+      ? await readField("signedAccountData", gaps, () => freshIgraAccountData(userAddress, activeAddresses)) : null;
+    const accountData = fresh?.accountData ?? await readField("accountData", gaps, async () => { await verifyStoredUsdBase(); return pool.getUserAccountData(userAddress); });
     const positions: PositionEntry[] = [];
-
-    for (let i = 0; i < addresses.length; i++) {
-      const addr = addresses[i];
-      if (DEAD_POOL_ADDRESSES.has(addr.toLowerCase())) continue;
-      const price = priceList[i] ?? 0n;
-
-      // Fetch actual decimals from the underlying token (USDC=6, WBTC=8, others=18)
-      const erc20 = new ERC20Contract(addr);
-      let decimals = 18;
-      try {
-        decimals = await erc20.decimals();
-      } catch { /* default 18 */ }
-
-      let rd;
-      try {
-        rd = await pool.getReserveData(addr);
-      } catch {
-        continue;
-      }
-
-      const aToken = new ERC20Contract(rd.aTokenAddress);
-      const varDebtToken = new ERC20Contract(rd.variableDebtTokenAddress);
-
-      let aBalance = 0n;
-      let debtBalance = 0n;
-
-      try { aBalance = await aToken.balanceOf(userAddress); } catch { /* ignore */ }
-      try { debtBalance = await varDebtToken.balanceOf(userAddress); } catch { /* ignore */ }
-
-      if (aBalance === 0n && debtBalance === 0n) continue;
-
-      const denom = 10n ** BigInt(decimals);
-      const suppliedUSD = Number((aBalance * price * 1_000_000n) / (denom * 10n ** 8n)) / 1_000_000;
-      const borrowedUSD = Number((debtBalance * price * 1_000_000n) / (denom * 10n ** 8n)) / 1_000_000;
-
-      // Resolve symbol: use whitelist first, fall back to on-chain symbol()
-      let symbol = TOKEN_SYMBOLS[addr.toLowerCase()];
-      if (!symbol) {
-        try {
-          symbol = await erc20.symbol();
-        } catch {
-          symbol = addr.slice(0, 8);
-        }
-      }
-
-      const suppliedTokens = Math.round(Number((aBalance * 1_000_000n) / denom)) / 1_000_000;
-      const borrowedTokens = Math.round(Number((debtBalance * 1_000_000n) / denom)) / 1_000_000;
-
-      positions.push({
-        asset: symbol,
-        address: addr,
-        supplied: Math.round(suppliedTokens * 100) / 100,
-        borrowed: Math.round(borrowedTokens * 100) / 100,
-        suppliedUSD: Math.round(suppliedUSD * 100) / 100,
-        borrowedUSD: Math.round(borrowedUSD * 100) / 100,
+    for (const addr of activeAddresses) {
+      const assetGaps: ReadGap[] = [];
+      const token = new ERC20Contract(addr);
+      const decimals = await readField("decimals", assetGaps, async () => {
+        const value = await token.decimals();
+        if (!Number.isInteger(value) || value < 0 || value > 255) throw new Error("Invalid decimals");
+        return value;
       });
+      const reserve = await readField("reserve", assetGaps, () => pool.getReserveData(addr));
+      const suppliedRaw = reserve === null ? null : await readField("supplied", assetGaps, () => new ERC20Contract(reserve.aTokenAddress).balanceOf(userAddress));
+      const borrowedRaw = reserve === null ? null : await readField("borrowed", assetGaps, () => new ERC20Contract(reserve.variableDebtTokenAddress).balanceOf(userAddress));
+      if (suppliedRaw === 0n && borrowedRaw === 0n && !assetGaps.length) continue;
+      const price = fresh?.prices.get(addr.toLowerCase()) ?? await readField("priceUSD", assetGaps, async () => {
+        await verifyStoredUsdBase();
+        const value = await oracle.getAssetPrice(addr);
+        if (value <= 0n) throw new Error("Non-positive oracle price");
+        return value;
+      });
+      const supplied = tokenUnits(suppliedRaw, decimals);
+      const borrowed = tokenUnits(borrowedRaw, decimals);
+      const priceUSD = price === null ? null : Number(price) / 1e8;
+      positions.push({ asset: TOKEN_SYMBOLS[addr.toLowerCase()] ?? addr, address: addr,
+        supplied, borrowed, suppliedUSD: usdValue(supplied, priceUSD), borrowedUSD: usdValue(borrowed, priceUSD), gaps: assetGaps });
     }
 
     // Read stKSKD vault position
     const stKSKDToken = new ERC20Contract(CONTRACTS.stKSKDVault);
-    let stakedKSKD = 0;
+    let stakedKSKD: number | null = null;
     try {
       const stShares = await stKSKDToken.balanceOf(userAddress);
       stakedKSKD = Math.round(Number((stShares * 1_000_000n) / WAD)) / 1_000_000;
-    } catch { /* ignore */ }
+    } catch (error) { gaps.push({ field: "stakedKSKD", reason: String(error) }); }
 
     // Compute APY metrics
-    let netPositionAPY = 0;
-    let avgSupplyAPY = 0;
+    let netPositionAPY: number | null = null;
+    let avgSupplyAPY: number | null = null;
     try {
+      if (!accountData) throw new Error("Account valuation unavailable");
       const marketsData = await getMarkets();
       if ("error" in marketsData) throw new Error("markets unavailable");
-      const marketMap: Record<string, { supplyAPY: number; borrowAPY: number }> = {};
+      const marketMap: Record<string, { supplyAPY: number | null; borrowAPY: number | null }> = {};
       marketsData.markets.forEach((mk) => {
         marketMap[mk.asset.toUpperCase()] = mk;
       });
@@ -156,7 +174,7 @@ export async function getPosition(
 
       for (const pos of positions) {
         const mk = marketMap[pos.asset?.toUpperCase()];
-        if (!mk) continue;
+        if (!mk || mk.supplyAPY === null || mk.borrowAPY === null || pos.suppliedUSD === null || pos.borrowedUSD === null) throw new Error("Incomplete position yield inputs");
         totalSupplyYieldUSD += pos.suppliedUSD * (mk.supplyAPY / 100);
         totalBorrowCostUSD += pos.borrowedUSD * (mk.borrowAPY / 100);
         totalSuppliedUSD += pos.suppliedUSD;
@@ -166,59 +184,61 @@ export async function getPosition(
         ? Math.round((totalSupplyYieldUSD / totalSuppliedUSD) * 10000) / 100
         : 0;
 
+      if (totalCollateralUSD === 0) netPositionAPY = 0;
       if (totalCollateralUSD > 0) {
         netPositionAPY = Math.round(((totalSupplyYieldUSD - totalBorrowCostUSD) / totalCollateralUSD) * 10000) / 100;
       }
-    } catch { /* net APY is best-effort */ }
+    } catch (error) { gaps.push({ field: "positionAPY", reason: String(error) }); }
 
     // Emission APY: annualize pending KSKD rewards using live oracle price
-    let pendingKSKDRewards = 0;
-    let kskdPriceUSD = 0;
-    let netPositionAPYWithEmissions = netPositionAPY;
+    let pendingKSKDRewards: number | null = null;
+    let kskdPriceUSD: number | null = null;
+    let netPositionAPYWithEmissions: number | null = null;
     try {
       const oracle = new OracleContract(CONTRACTS.priceOracle);
-      const KSKD_ADDRESS = "0x2d17780a59044D49FeEf0AA9cEaB1B6e3161aFf7";
-      const kskdPriceRaw = await oracle.getAssetPrice(KSKD_ADDRESS);
-      kskdPriceUSD = Math.round(Number(kskdPriceRaw * 1_000_000n / 10n ** 8n)) / 1_000_000;
-
+      if (!accountData || netPositionAPY === null) throw new Error("Account yield unavailable");
       const rewardsData = await getUserRewards({ address: userAddress });
-      if (!("error" in rewardsData)) {
-        pendingKSKDRewards = rewardsData.accruedKSKD ?? 0;
-        // Annualize: assume rewards accrue over current epoch (~30 days)
-        // annualizedEmissionUSD = pendingKSKD * kskdPrice * (365/30)
-        const epochDays = 30;
-        const annualizedEmissionUSD = pendingKSKDRewards * kskdPriceUSD * (365 / epochDays);
-        const totalCollateralUSD = baseToUSD(accountData.totalCollateralBase);
-        if (totalCollateralUSD > 0 && annualizedEmissionUSD > 0) {
-          const emissionAPY = Math.round((annualizedEmissionUSD / totalCollateralUSD) * 10000) / 100;
-          netPositionAPYWithEmissions = Math.round((netPositionAPY + emissionAPY) * 100) / 100;
-        }
+      if ("error" in rewardsData) throw new Error("Rewards unavailable: " + rewardsData.error);
+      const accrued = rewardsData.accruedKSKD;
+      if (typeof accrued !== "number" || !Number.isFinite(accrued) || accrued < 0) throw new Error("Invalid accrued rewards");
+      pendingKSKDRewards = accrued;
+      if (accrued === 0) {
+        // Known zero rewards require no reward-token price; preserve the base yield.
+        netPositionAPYWithEmissions = netPositionAPY;
+      } else {
+        await verifyStoredUsdBase();
+        const kskdPriceRaw = await oracle.getAssetPrice(TOKENS.KSKD);
+        if (kskdPriceRaw <= 0n) throw new Error("Invalid KSKD price");
+        kskdPriceUSD = Number(kskdPriceRaw) / 1e8;
+        const annualizedEmissionUSD = accrued * kskdPriceUSD * (365 / 30);
+        const collateral = baseToUSD(accountData.totalCollateralBase);
+        if (collateral <= 0) throw new Error("Emission APY denominator is zero");
+        netPositionAPYWithEmissions = Math.round((netPositionAPY + annualizedEmissionUSD / collateral * 100) * 100) / 100;
       }
-    } catch { /* emission APY is best-effort */ }
+    } catch (error) { gaps.push({ field: "emissionAPY", reason: String(error) }); }
 
     // Eligibility: read live supplier/borrower KSKD emission eligibility from KaskadStrategy
     let eligibility: {
-      isSupplierEligible: boolean;
-      isBorrowerEligible: boolean;
+      isSupplierEligible: boolean | null;
+      isBorrowerEligible: boolean | null;
       supplierEligibleSince: string | null;
       borrowerEligibleSince: string | null;
       supplierUptimeThresholdPct: string;
       borrowerUptimeThresholdPct: string;
-      currentEpoch: number;
+      currentEpoch: number | null;
       note: string;
     } = {
-      isSupplierEligible: false,
-      isBorrowerEligible: false,
+      isSupplierEligible: null,
+      isBorrowerEligible: null,
       supplierEligibleSince: null,
       borrowerEligibleSince: null,
       supplierUptimeThresholdPct: "n/a",
       borrowerUptimeThresholdPct: "n/a",
-      currentEpoch: 0,
+      currentEpoch: null,
       note: "Eligibility unavailable",
     };
+    const eligibilityProvider = new ethers.JsonRpcProvider(RPC_URL);
     try {
-      const { ethers } = await import("ethers");
-      const provider = new ethers.JsonRpcProvider(process.env.RPC_URL ?? "https://galleon-testnet.igralabs.com:8545");
       const strategy = new ethers.Contract(
         CONTRACTS.kaskadStrategy,
         [
@@ -228,7 +248,7 @@ export async function getPosition(
           "function supplierUptimeThresholdBps() view returns (uint16)",
           "function borrowerUptimeThresholdBps() view returns (uint16)",
         ],
-        provider
+        eligibilityProvider
       );
       const state = await strategy.userEpochState(userAddress);
       const currentEpoch = Number(state[0]);
@@ -249,16 +269,20 @@ export async function getPosition(
         currentEpoch,
         note: `Epoch ${currentEpoch}: supplier ${isSupplierEligible ? "✓ eligible" : "✗ not eligible"} | borrower ${isBorrowerEligible ? "✓ eligible" : "✗ not eligible"}. Eligibility gates KSKD emission rewards each epoch.`,
       };
-    } catch { /* eligibility is best-effort */ }
+    } catch (error) { gaps.push({ field: "eligibility", reason: String(error) }); }
+    finally { eligibilityProvider.destroy(); }
 
     return {
+      status: gaps.length || positions.some(p => p.gaps.length) ? "partial" : "available",
+      gaps,
+      accountPriceSource: fresh ? "fresh-signed" : accountData ? "stored" : "unavailable",
       address: userAddress,
-      totalCollateralUSD: Math.round(baseToUSD(accountData.totalCollateralBase) * 100) / 100,
-      totalDebtUSD: Math.round(baseToUSD(accountData.totalDebtBase) * 100) / 100,
-      availableBorrowsUSD: Math.round(baseToUSD(accountData.availableBorrowsBase) * 100) / 100,
-      healthFactor: wadToHF(accountData.healthFactor),
-      ltv: Number(accountData.ltv) / 100,
-      liquidationThreshold: Number(accountData.currentLiquidationThreshold) / 100,
+      totalCollateralUSD: accountData ? Math.round(baseToUSD(accountData.totalCollateralBase) * 100) / 100 : null,
+      totalDebtUSD: accountData ? Math.round(baseToUSD(accountData.totalDebtBase) * 100) / 100 : null,
+      availableBorrowsUSD: accountData ? Math.round(baseToUSD(accountData.availableBorrowsBase) * 100) / 100 : null,
+      healthFactor: accountData ? wadToHF(accountData.healthFactor) : null,
+      ltv: accountData ? Number(accountData.ltv) / 100 : null,
+      liquidationThreshold: accountData ? Number(accountData.currentLiquidationThreshold) / 100 : null,
       avgSupplyAPY,
       netPositionAPY,
       netPositionAPYWithEmissions,

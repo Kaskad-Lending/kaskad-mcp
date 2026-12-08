@@ -51,6 +51,10 @@ export async function checkHealthFactor(
   const liquidationThreshold = position.liquidationThreshold;
   const hf = position.healthFactor;
 
+  if (totalDebtUSD === null || totalCollateralUSD === null || availableBorrowsUSD === null || liquidationThreshold === null || hf === null || (totalDebtUSD > 0 && typeof hf !== "number")) {
+    return { error: "Health factor unavailable: incomplete account valuation", details: position.gaps };
+  }
+
   // No debt — position is safe, HF is infinite
   if (totalDebtUSD === 0) {
     return {

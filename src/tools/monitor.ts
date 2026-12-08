@@ -1,3 +1,4 @@
+import { formatReadNumber } from "../read-state.js";
 /**
  * Kaskad DeFi Agent — Yield Optimizer & Health Monitor
  *
@@ -59,7 +60,7 @@ interface StrategyDecision {
   details?: string;
 }
 
-async function evaluateStrategy(
+export async function evaluateStrategy(
   position: Awaited<ReturnType<typeof getPosition>>,
   markets: Awaited<ReturnType<typeof getMarkets>>,
   govParams: Awaited<ReturnType<typeof getGovernanceParams>>,
@@ -70,6 +71,10 @@ async function evaluateStrategy(
   }
   if ("error" in govParams) {
     return { action: "none", reason: "Governance params unavailable — skipping strategy" };
+  }
+
+  if (position.status !== "available" || markets.status !== "available" || markets.oracle.status !== "available") {
+    return { action: "none", reason: "PARTIAL read data — strategy withheld" };
   }
 
   const hf = typeof hfResult.healthFactor === "number" ? hfResult.healthFactor : 999;
@@ -93,20 +98,20 @@ async function evaluateStrategy(
 
   // 3. Check best supply APY opportunity
   if (!("error" in markets)) {
-    const sortedByAPY = [...markets.markets].sort((a, b) => b.supplyAPY - a.supplyAPY);
+    const sortedByAPY = [...markets.markets].sort((a, b) => (b.supplyAPY ?? -Infinity) - (a.supplyAPY ?? -Infinity));
     const bestMarket = sortedByAPY[0];
     const currentPositions = !("error" in position) ? position.positions : [];
     const currentBest = currentPositions.reduce(
       (best: { asset: string; apy: number } | null, p) => {
         const mk = markets.markets.find((m) => m.asset.toUpperCase() === p.asset.toUpperCase());
-        if (!mk || p.suppliedUSD <= 0) return best;
+        if (!mk || mk.supplyAPY === null || p.suppliedUSD === null || p.suppliedUSD <= 0) return best;
         if (!best || mk.supplyAPY > best.apy) return { asset: p.asset, apy: mk.supplyAPY };
         return best;
       },
       null
     );
 
-    if (bestMarket && currentBest && bestMarket.supplyAPY > currentBest.apy + 0.5) {
+    if (bestMarket && bestMarket.supplyAPY !== null && currentBest && bestMarket.supplyAPY > currentBest.apy + 0.5) {
       return {
         action: "rebalance",
         reason: `Better yield available: ${bestMarket.asset} at ${bestMarket.supplyAPY.toFixed(2)}% vs current best ${currentBest.asset} at ${currentBest.apy.toFixed(2)}%`,
@@ -120,7 +125,7 @@ async function evaluateStrategy(
 
 // ── Report builder ────────────────────────────────────────────────────────────
 
-function buildReport(
+export function buildReport(
   timestamp: string,
   hfResult: Awaited<ReturnType<typeof checkHealthFactor>>,
   position: Awaited<ReturnType<typeof getPosition>>,
@@ -133,19 +138,19 @@ function buildReport(
     : "❓";
 
   const posLine = !("error" in position)
-    ? `Collateral: $${position.totalCollateralUSD.toLocaleString()} | Debt: $${position.totalDebtUSD.toLocaleString()} | Available: $${position.availableBorrowsUSD.toLocaleString()}`
+    ? `Collateral: $${formatReadNumber(position.totalCollateralUSD)} | Debt: $${formatReadNumber(position.totalDebtUSD)} | Available: $${formatReadNumber(position.availableBorrowsUSD)}`
     : "Position data unavailable";
 
   const apyLine = !("error" in markets)
     ? markets.markets
-        .filter((m) => m.liquidityAvailableUSD > 0)
+        .filter((m) => m.liquidityAvailableUSD === null || m.liquidityAvailableUSD > 0)
         .slice(0, 5)
-        .map((m) => `${m.asset} ${m.supplyAPY.toFixed(1)}%`)
+        .map((m) => `${m.asset} ${formatReadNumber(m.supplyAPY, 1)}%`)
         .join(" | ")
     : "Market data unavailable";
 
   const eligLine = !("error" in position) && position.eligibility
-    ? `Supplier ${position.eligibility.isSupplierEligible ? "✅" : "❌"} | Borrower ${position.eligibility.isBorrowerEligible ? "✅" : "❌"} | Epoch ${position.eligibility.currentEpoch}`
+    ? `Supplier ${position.eligibility.isSupplierEligible === null ? "N/A" : position.eligibility.isSupplierEligible ? "✅" : "❌"} | Borrower ${position.eligibility.isBorrowerEligible === null ? "N/A" : position.eligibility.isBorrowerEligible ? "✅" : "❌"} | Epoch ${position.eligibility.currentEpoch}`
     : "";
 
   const actionIcon = decision.action === "none" ? "—" :
