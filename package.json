@@ -1,13 +1,13 @@
 {
   "name": "kaskad-mcp",
   "version": "1.0.0",
-  "description": "MCP server for Kaskad Protocol — reads live on-chain state from Igra (testnet or mainnet). Set KASKAD_NETWORK=mainnet for mainnet.",
+  "description": "MCP servers for Kaskad Protocol — the Igra server (testnet or mainnet, set KASKAD_NETWORK=mainnet for mainnet) and a separate read-only server for Robinhood Chain.",
   "main": "dist/index.js",
   "scripts": {
     "build": "npx tsc",
     "start": "node dist/index.js",
     "dev": "npx ts-node src/index.ts",
-    "test": "npm run build && node --test test/pure-functions.test.js",
+    "test": "npm run build && node --test test/*.test.js",
     "start:robinhood-readonly": "node dist/robinhood-readonly.js"
   },
   "dependencies": {

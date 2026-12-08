@@ -2,6 +2,8 @@
 
 MCP (Model Context Protocol) server for **Kaskad Protocol** — reads live on-chain state from the Igra Galleon Testnet, executes transactions, and exposes tokenomics data via 11 tools.
 
+A second, independent entry point, `dist/robinhood-readonly.js`, serves the Kaskad market on **Robinhood Chain** with four read-only tools and no wallet. See [Robinhood Chain (read-only)](#robinhood-chain-read-only).
+
 ## Tools
 
 | Tool | Description |
@@ -23,11 +25,14 @@ MCP (Model Context Protocol) server for **Kaskad Protocol** — reads live on-ch
 ```bash
 npm install
 npm run build
-npm test        # 19 unit tests (pure functions, no network)
-node dist/index.js
+npm test        # pure functions plus the Robinhood server against local stand-ins (no network)
+node dist/index.js                 # Igra server
+node dist/robinhood-readonly.js    # Robinhood Chain read-only server
 ```
 
 ## Wallet Setup
+
+> Applies to the Igra server (`dist/index.js`) only. The Robinhood Chain server takes no key.
 
 > **Security — read before proceeding**
 > 
@@ -105,6 +110,66 @@ Add to your MCP client (e.g. Claude Desktop `claude_desktop_config.json`):
 | WIKAS (iKAS) | `0xA7CEd4eFE5C3aE0e5C26735559A77b1e38950a14` |
 | KSKD | `0x2d17780a59044D49FeEf0AA9cEaB1B6e3161aFf7` |
 
+## Robinhood Chain (read-only)
+
+`dist/robinhood-readonly.js` is a separate MCP server for the Kaskad market on Robinhood Chain. It constructs no signer, its code reads no environment variable, and it loads no module of the Igra server.
+
+```bash
+npm run build
+node dist/robinhood-readonly.js
+```
+
+Start it with `node` as shown. `npm run start:robinhood-readonly` prints a banner on stdout, which is the MCP channel; add `-s` if you need the script.
+
+```json
+{
+  "mcpServers": {
+    "kaskad-robinhood": {
+      "command": "node",
+      "args": ["/path/to/kaskad-mcp/dist/robinhood-readonly.js"]
+    }
+  }
+}
+```
+
+There is no `env` block: this server takes no key.
+
+| Tool | Description |
+|------|-------------|
+| `getProtocolInfo` | Static metadata: network, contract addresses, tool list, limitations |
+| `getMarkets` | Every reserve at one block: supply/borrow APR and APY, totals, available liquidity, utilization, caps, price and risk parameters |
+| `getPosition` | Supplied and borrowed balances of a wallet, with account health as the pool computes it |
+| `getProtocolModes` | Risk configuration per reserve (LTV, liquidation threshold and bonus, caps, isolation and siloed flags) and the price-oracle sentinel state |
+
+| Property | Value |
+|----------|-------|
+| Chain ID | 4663 |
+| Network | Robinhood Chain |
+| RPC | `https://rpc.mainnet.chain.robinhood.com` |
+| Explorer | `https://robinhoodchain.blockscout.com` |
+| Signed price service | `https://nuntius.kaskad.live/prices` |
+
+| Contract | Address |
+|----------|---------|
+| Pool | `0x91D1D9294a5e735746FA3e68BF88286cA6c485d5` |
+| PoolAddressesProvider | `0x3e9a28d988eE889B47bF257F0e103960721475d0` |
+| UiPoolDataProvider | `0x246d0527B89DA0126876De377666902647600EA9` |
+| UiDataProviderWrapper | `0xD0aeCb6d38a09C33d02396ed2D3b0F7eDcF8F669` |
+| PriceOracle | `0x1fB1Bb18297467181a0698D2BA332B95cD13FB30` |
+| KaskadPriceOracle | `0xB4922b744cc395E05Cc962d55FA63FBab0599ec2` |
+
+The reserve list is not hardcoded: `getMarkets` and `getProtocolModes` read it from the pool on every call.
+
+### How it reads
+
+- **One block per call.** A call checks `eth_chainId` against 4663, pins the latest block and makes every `eth_call` at that block. Each response carries `blockNumber` and `capturedAt`.
+- **Prices are pull-based.** Signed prices come from the price service and are applied only inside an `eth_call` simulation; nothing is submitted. `priceSource` is `fresh-signed` when the on-chain oracle accepts the offered update at the pinned block, `stored` when the feed already holds a valid price, and `unavailable` otherwise. An update the oracle does not accept does not fail the call: that reserve is reported as `stored` or `unavailable` and the other reserves are unaffected. USD fields of an unpriced reserve are `null`, never `0`. `oracle.unavailableAssets` lists the unpriced reserves. `oracle.signedPriceService` reports whether the service was readable: `ok`, `unreachable`, `http_error`, `malformed` or `too_large` (a response above 1 MiB is not read).
+- **At most 64 signed updates per call.** `oracle.signedUpdatesReceived` counts the well-formed updates in the service response and `oracle.signedUpdatesOffered` those passed to the oracle. Updates for the asset ids of the pool's own price feeds are offered first, the rest follow in service order. When some are left out, `oracle.reason` says how many.
+- **Account health comes from the pool.** `accountRisk` holds the values the pool computes, including `healthFactorWad`. `healthFactorBelowOne` is only the comparison of that health factor with 1. It does not say a liquidation call would succeed: the pool also requires both reserves to be active, not paused and out of their liquidation grace period, the chosen collateral to be enabled as collateral for the account and the account to owe the chosen debt asset. While the health factor is at least 0.95 it also requires the price-oracle sentinel to allow liquidations (`sentinel.liquidationAllowed`); below 0.95 the pool does not consult the sentinel. When the pool cannot value the account because an asset it holds has no accepted price, `accountRisk` is `null` and `accountRiskReason` says why; the server does not substitute its own estimate.
+- **Four RPC methods.** The provider sends `eth_chainId`, `eth_blockNumber`, `eth_getBlockByNumber` and `eth_call`, and refuses any other method before it leaves the process.
+- **Errors.** A failed call returns `isError: true` with `{ "error": "...", "code": "..." }`. Codes: `invalid_address`, `unknown_tool`, `chain_mismatch`, `rpc_unavailable`, `contract_error`, `method_not_allowed`, `timeout`, `internal_error`. The message never quotes a remote endpoint; the raw cause goes to stderr. A call is bounded by a 30 s deadline and closes its RPC connections when it ends.
+- **Not available on Robinhood Chain.** Write tools, emissions, governance and indexed data (past liquidations, APY snapshots, per-wallet transactions).
+
 ## Architecture
 
 ```
@@ -114,6 +179,10 @@ src/
 ├── rpc.ts            # Raw JSON-RPC client (fetch-based, no ethers Provider)
 ├── typed-contracts.ts # Typed wrappers (Pool, Oracle, ERC20, Governor, Rewards, etc.)
 ├── index.ts          # MCP server + health HTTP endpoint
+├── robinhood-config.ts   # Robinhood Chain constants, tool and RPC-method enums, read-only provider
+├── robinhood-codec.ts    # Pure conversions, signed-price payload parsing, error type
+├── robinhood-read.ts     # Block-pinned reads: markets, position, protocol modes
+├── robinhood-readonly.ts # Robinhood Chain read-only MCP server (separate entry point)
 └── tools/
     ├── getMarkets.ts
     ├── getPosition.ts
