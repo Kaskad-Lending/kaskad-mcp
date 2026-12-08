@@ -89,6 +89,41 @@ Addresses below are resolved dynamically by the MCP server based on `KASKAD_NETW
 | WIKAS (iKAS) | `0xA7CEd4eFE5C3aE0e5C26735559A77b1e38950a14` |
 | IGRA | `0x04443457b050BBaa195bb71Ef6CCDb519CcB1f0f` |
 
+### Robinhood Chain (chain 4663) — separate read-only server
+
+The Kaskad market on Robinhood Chain is served by its own MCP server, `node dist/robinhood-readonly.js`. It is not selected by `KASKAD_NETWORK`, takes no wallet key and exposes no write tool. Everything else in this guide (gas rules, subgraph, emissions, governance, transactions) describes Igra and does not apply to it.
+
+- **RPC URL:** `https://rpc.mainnet.chain.robinhood.com`
+- **Explorer:** `https://robinhoodchain.blockscout.com`
+- **Signed price service:** `https://nuntius.kaskad.live/prices`
+
+| Tool | Use for |
+|------|---------|
+| `getProtocolInfo` | Network, contract addresses, tool list, limitations |
+| `getMarkets` | Every reserve at one block: APR/APY, totals, liquidity, utilization, caps, price, risk parameters |
+| `getPosition` | Wallet balances and the account health the pool computes |
+| `getProtocolModes` | Risk configuration per reserve and the price-oracle sentinel state |
+
+| Contract | Address |
+|----------|---------|
+| Pool Proxy (Aave V3) | `0x91D1D9294a5e735746FA3e68BF88286cA6c485d5` |
+| PoolAddressesProvider | `0x3e9a28d988eE889B47bF257F0e103960721475d0` |
+| UiPoolDataProvider | `0x246d0527B89DA0126876De377666902647600EA9` |
+| UiDataProviderWrapper | `0xD0aeCb6d38a09C33d02396ed2D3b0F7eDcF8F669` |
+| PriceOracle | `0x1fB1Bb18297467181a0698D2BA332B95cD13FB30` |
+| KaskadPriceOracle | `0xB4922b744cc395E05Cc962d55FA63FBab0599ec2` |
+
+Reading its output:
+
+- Every response describes one block (`blockNumber`, `capturedAt`). Read the reserve list from `getMarkets` or `getProtocolModes`; do not assume a fixed asset list.
+- A `null` USD field means the on-chain oracle accepts no price for that reserve at that block with the signed updates this call offered. It is not zero. Check `priceSource` (`fresh-signed`, `stored`, `unavailable`), `oracle.unavailableAssets` and `oracle.signedPriceService`: when the price service was not readable, no update is offered and only reserves with a valid stored price are priced.
+- A signed update the oracle does not accept does not fail the call: that reserve is reported as `stored` or `unavailable` and the other reserves are unaffected.
+- If you read the UiPoolDataProvider directly instead of using these tools, `getReservesData` reports `priceInMarketReferenceCurrency` 0 for a reserve the oracle cannot price at that block. Treat 0 as no price.
+- `oracle.reason` is a note, not an error. It names the unpriced reserves, the signed updates left out when the price service sends more than the 64 a call offers (`oracle.signedUpdatesReceived` against `oracle.signedUpdatesOffered`) and a price service that was not readable.
+- `accountRisk: null` means the pool could not value the account; `accountRiskReason` explains it. Do not treat such an account as healthy or as having no debt: its balances are still listed under `positions`.
+- `accountRisk.healthFactorBelowOne` is only the comparison of the pool's health factor with 1. Do not report it as "can be liquidated now": the pool also requires both reserves to be active, not paused and out of their liquidation grace period, the chosen collateral to be enabled as collateral for the account and the account to owe the chosen debt asset. While the health factor is at least 0.95 it also requires the price-oracle sentinel to allow liquidations (`sentinel.liquidationAllowed`); below 0.95 the pool does not consult the sentinel.
+- A failed call has `isError: true` and a JSON body `{ "error", "code" }`.
+
 ---
 
 ## 1. Reading Data (The Graph & Subgraph)
