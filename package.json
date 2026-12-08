@@ -7,7 +7,8 @@
     "build": "npx tsc",
     "start": "node dist/index.js",
     "dev": "npx ts-node src/index.ts",
-    "test": "npm run build && node --test test/pure-functions.test.js"
+    "test": "npm run build && node --test test/pure-functions.test.js",
+    "start:robinhood-readonly": "node dist/robinhood-readonly.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
