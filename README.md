@@ -1,6 +1,6 @@
 # kaskad-mcp
 
-MCP (Model Context Protocol) server for **Kaskad Protocol** — reads live on-chain state from the Igra Galleon Testnet, executes transactions, and exposes tokenomics data via 11 tools.
+MCP (Model Context Protocol) server for **Kaskad Protocol** — reads live on-chain state from the Igra Galleon Testnet, executes transactions, and exposes tokenomics data via 17 tools.
 
 A second, independent entry point, `dist/robinhood-readonly.js`, serves the Kaskad market on **Robinhood Chain** with four read-only tools and no wallet. See [Robinhood Chain (read-only)](#robinhood-chain-read-only).
 
@@ -15,10 +15,16 @@ A second, independent entry point, `dist/robinhood-readonly.js`, serves the Kask
 | `getUserRewards` | Claimable KSKD rewards for a wallet address |
 | `getProtocolInfo` | Static metadata + full AGENTS.md integration guide |
 | `getHistory` | Subgraph data: liquidations, APY snapshots, user transaction history |
+| `getStakingInfo` | stKSKD vault state for a wallet: stKSKD balance, KSKD wallet balance, holding duration |
+| `checkHealthFactor` | Checks a wallet's health factor against a threshold; returns `alert: true` when it is below |
 | `supply` | Supply an asset into the lending pool |
 | `borrow` | Borrow an asset against collateral |
 | `repay` | Repay outstanding debt |
 | `withdraw` | Withdraw supplied assets |
+| `setCollateral` | Enable or disable an asset as collateral for the connected wallet |
+| `stakeKSKD` | Stake KSKD into the stKSKD vault (1:1) |
+| `unstakeKSKD` | Redeem stKSKD shares back to KSKD (1:1) |
+| `claimRewards` | Claim all accrued KSKD rewards for the MCP wallet |
 
 ## Quick Start
 
