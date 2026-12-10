@@ -1,6 +1,7 @@
 import { readError } from "./read-state.js";
 import { AbiCoder, Interface, InterfaceAbi } from "ethers";
 import { RPC_URL } from "./contracts.js";
+import { revertDataOf, revertName } from "./robinhood-codec.js";
 
 let _reqId = 1;
 
@@ -25,13 +26,15 @@ export async function rpcCall(method: string, params: unknown[]): Promise<unknow
   }
 
   const json = (await res.json()) as { result?: unknown; error?: { message: string; data?: string; code?: number } };
-  if (json.error) {
-    const error = new Error(`RPC error: ${json.error.message}`) as Error & { data?: string; code?: number };
-    error.data = json.error.data;
-    error.code = json.error.code;
-    throw error;
-  }
+  if (json.error) throw rpcError(json.error);
   return json.result;
+}
+
+/** Error for a JSON-RPC error reply; a revert reads "contract call reverted: <error name or selector>". */
+function rpcError(reply: { message: string; data?: string; code?: number }): Error & { data?: string; code?: number } {
+  const revert = revertDataOf({ info: { error: reply } });
+  const message = revert === null ? `RPC error: ${reply.message}` : `contract call reverted: ${revertName(revert)}`;
+  return Object.assign(new Error(message), { data: reply.data, code: reply.code });
 }
 
 /** eth_blockNumber → number */

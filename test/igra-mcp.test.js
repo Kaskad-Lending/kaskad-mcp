@@ -9,7 +9,7 @@ const stub = require("./helpers/igra-stub.js");
 const SERVER_ENTRY = path.join(stub.DIST, "index.js");
 const TEST_DIR = __dirname;
 const RESPONSE_LIMIT_MS = 30_000;
-// Long enough that the three calls after the first eth_call all meet the outage.
+// Long enough that the three calls after the first price service request all meet the outage.
 const OUTAGE_MS = 1_500;
 
 const pick = (object, keys) => Object.fromEntries(keys.map((key) => [key, object[key]]));
@@ -23,11 +23,16 @@ function startServer(t, env) {
   const out = { stdout: "", stderr: "" };
   const waiting = new Map();
   child.stderr.on("data", (chunk) => (out.stderr += chunk));
+  child.stdout.setEncoding("utf8");
+  let partial = "";
+  // Only JSON lines are answers; the test asserts on any other line from out.stdout.
   child.stdout.on("data", (chunk) => {
     out.stdout += chunk;
-    for (const line of chunk.toString().split("\n")) {
-      const message = line.trim() === "" ? null : JSON.parse(line);
-      if (message !== null && waiting.has(message.id)) waiting.get(message.id)(message);
+    const lines = (partial + chunk).split("\n");
+    partial = lines.pop();
+    for (const line of lines.filter((entry) => entry.startsWith("{"))) {
+      const message = JSON.parse(line);
+      if (waiting.has(message.id)) waiting.get(message.id)(message);
     }
   });
   const exited = new Promise((resolve) => child.on("close", resolve));
@@ -73,12 +78,11 @@ describe("igra mcp: network boundary", () => {
 });
 
 describe("igra mcp: stdio entry point", () => {
-  it("writes only JSON-RPC messages to stdout while the RPC drops every connection and recovers after it", async (t) => {
+  it("writes only JSON-RPC messages to stdout while the RPC drops every connection after the price service request", async (t) => {
     const signedAt = BigInt(Math.floor(Date.now() / 1000)) - 30n;
-    const igra = await stub.startIgra(t, {
-      payload: (chain) => stub.signedPayload(chain, signedAt),
-      arrange: (chain) => (chain.outageMs = OUTAGE_MS),
-    });
+    const igra = await stub.startIgra(t, { payload: (chain) => stub.signedPayload(chain, signedAt) });
+    igra.chain.outageStarts = () => igra.service.hits.count > 0;
+    igra.chain.outageMs = OUTAGE_MS;
     const server = startServer(t, igra.env({ MCP_HEALTH_PORT: "0" }));
 
     const initialized = await server.request("initialize", {
@@ -101,19 +105,24 @@ describe("igra mcp: stdio entry point", () => {
     const duringOutage = [];
     for (const entry of calls) duringOutage.push(await call(entry));
     assert.equal(igra.chain.outages, 1);
-    assert.equal(duringOutage[0].error, "On-chain read failed");
     await delay(OUTAGE_MS);
     const recovered = await call(calls[0]);
 
+    const lines = server.out.stdout.split("\n").filter((line) => line !== "");
+    assert.deepEqual(lines.filter((line) => !line.startsWith("{")), []);
+    assert.equal(lines.length, 2 + calls.length);
+    for (const line of lines) assert.equal(JSON.parse(line).jsonrpc, "2.0", line);
+    assert.deepEqual(duringOutage.map((result) => result.error ?? result.accountPriceSource), [
+      "unavailable",
+      "Market enumeration failed before pricing",
+      "On-chain read failed",
+    ]);
     assert.deepEqual(pick(recovered, ["status", "accountPriceSource", "healthFactor"]), {
       status: "available",
       accountPriceSource: "fresh-signed",
       healthFactor: 2,
     });
-    assert.equal(igra.service.hits.count, 1);
-    const lines = server.out.stdout.split("\n").filter((line) => line !== "");
-    assert.equal(lines.length, 2 + calls.length);
-    for (const line of lines) assert.equal(JSON.parse(line).jsonrpc, "2.0", line);
+    assert.equal(igra.service.hits.count, 2);
     assert.deepEqual(stub.refusedConnections(server.out.stderr), []);
   });
 
@@ -133,9 +142,9 @@ describe("igra mcp: stdio entry point", () => {
 });
 
 describe("igra mcp: test discovery", () => {
-  it("runs every test file under npm test through the test/*.test.js glob", () => {
+  it("runs every test file under npm test through the test/*.test.js glob with a per-test time limit", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(TEST_DIR, "..", "package.json"), "utf8"));
-    assert.match(manifest.scripts.test, /node --test test\/\*\.test\.js$/);
+    assert.match(manifest.scripts.test, /node --test --test-timeout=[1-9][0-9]* test\/\*\.test\.js$/);
 
     const testFiles = fs
       .readdirSync(TEST_DIR, { recursive: true })

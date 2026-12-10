@@ -22,8 +22,8 @@ import { OracleStatus } from "../robinhood-codec.js";
 
 const WALLET = process.env.WALLET_ADDRESS ?? "0xFcBD0dA4428c7697EA06b705Cea9F6A8858d6094";
 const DISCORD_WEBHOOK = process.env.DISCORD_WEBHOOK_MCP_LIVE ?? "";
-export const HF_TARGET = 1.8;
-export const HF_FLOOR = 1.5;
+const HF_TARGET = 1.8;
+const HF_FLOOR = 1.5;
 
 // ── Discord reporter ──────────────────────────────────────────────────────────
 
@@ -60,16 +60,16 @@ export enum StrategyAction {
   Repay = "repay",
 }
 
-export interface StrategyDecision {
+interface StrategyDecision {
   action: StrategyAction;
   reason: string;
   details?: string;
 }
 
 /** A tool read that threw or returned an error object. */
-export interface ReadFailure { error: string }
+interface ReadFailure { error: string }
 
-export type GovernanceParams = Awaited<ReturnType<typeof getGovernanceParams>>;
+type GovernanceParams = Awaited<ReturnType<typeof getGovernanceParams>>;
 
 /**
  * HF below the floor always repays and below the target always holds, whatever the other reads say.

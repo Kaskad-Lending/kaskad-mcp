@@ -48,7 +48,7 @@ A signed price is used when the service returns exactly one entry for the asset'
 
 ### `status` and `gaps`
 
-`status` is `available` when every value was read and `partial` when at least one was not. Each value that was not read is listed in `gaps` as `{ "field", "reason", "data"? }`: `reason` is the failure text (at most 300 characters, cut with `…`) and `data` is revert data when the call returned some.
+`status` is `available` when every value was read and `partial` when at least one was not, except `kskdPriceUSD` (see [`null`](#null)). Each other value that was not read is listed in `gaps` as `{ "field", "reason", "data"? }`: `reason` is the failure text (at most 300 characters, cut with `…`) and `data` is revert data when the call returned some. A stored read that reverted has the reason `contract call reverted: <error name or 4-byte selector>` or `contract call reverted: revert without data`.
 
 - `getMarkets`: each market has its own `status` and `gaps`. The top-level `status` is `partial` when any market is partial or no market is listed. `oracle.status` is `available`, `partial` or `unavailable` by how many markets have a `priceUSD`; `oracle.reason` joins the `priceUSD` reasons.
 - `getPosition`: `gaps` holds account-level gaps and each entry of `positions` has its own `gaps`; `status` is `partial` when any of them is non-empty. `positions` lists a reserve unless both balances were read as zero.
@@ -60,7 +60,7 @@ A signed price is used when the service returns exactly one entry for the asset'
 | `borrowed` | The position's debt balance was not read; `borrowed` and `borrowedUSD` are `null`. |
 | `decimals` | Token decimals were not read; the token amounts and USD values of that market or position are `null`. |
 | `eligibility` | Emission eligibility was not read; the `eligibility` values are `null` or `n/a` and its `note` is `Eligibility unavailable`. |
-| `emissionAPY` | Rewards were not read, the KSKD price was not read while rewards are not zero, or total collateral is zero; `netPositionAPYWithEmissions` is `null`. |
+| `emissionAPY` | Rewards were not read, the KSKD price was not read while `pendingKSKDRewards` is not `0` (reason prefixed with `KSKD price: `), or total collateral is zero; `netPositionAPYWithEmissions` is `null`. |
 | `positionAPY` | `avgSupplyAPY` and `netPositionAPY` are `null` (account valuation or markets unavailable), or one position is left out of them (reason prefixed with `<asset> (<address>): `). |
 | `priceSource` | Chain 38833 only: the asset has no fresh signed price; the reason is its signed-path error and the price falls back to `stored` or `unavailable`. |
 | `priceUSD` | No on-chain price was read: the price oracle base check (USD / 1e8) or `getAssetPrice` failed, or the price was not positive; `priceSource` is `unavailable`. |
@@ -74,13 +74,13 @@ A signed price is used when the service returns exactly one entry for the asset'
 
 ### `null`
 
-`null` means the value was not read. It never stands for zero: a value read as zero is `0`. A value computed from a `null` input is `null` too, and a gap names the cause. These `null`s have no gap:
+`null` means the value was not read or does not apply. It never stands for zero: a value read as zero is `0`. A value computed from a `null` input is `null` too. A value that was not read has a gap naming the cause, except `kskdPriceUSD`: it is always the price oracle's stored `getAssetPrice`, has no `priceSource`, and a failed read adds an `emissionAPY` gap only while `pendingKSKDRewards` is not `0`. These `null`s have no gap:
 
 - `priceTimestamp` and `priceAgeSeconds` of a price that is not `fresh-signed`;
 - `signedPriceError` of a `fresh-signed` market and of every market on testnet;
 - `eligibility.supplierEligibleSince` and `borrowerEligibleSince` when the strategy reports no start time;
 - `recommendedAction` of a `safe` or `no_position` result;
-- `kskdPriceUSD` when pending rewards are zero and the KSKD price was not read;
+- `kskdPriceUSD` when `pendingKSKDRewards` is `0` and the KSKD price was not read;
 - `oracle.reason` when every market has a price.
 
 ### `accountPriceSource`

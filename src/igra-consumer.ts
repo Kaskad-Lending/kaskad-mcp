@@ -61,7 +61,7 @@ interface Applied {
   readonly errors: Map<string, string>;
 }
 
-export interface ConsumerPrices {
+interface ConsumerPrices {
   /** Positive reserve price by lower-case reserve address. */
   readonly prices: Map<string, bigint>;
   /** Assets without a positive reserve price. */
@@ -73,7 +73,7 @@ export interface ConsumedPrices extends ConsumerPrices {
   readonly offered: SignedUpdate[];
 }
 
-export interface IgraAccountData {
+interface IgraAccountData {
   readonly totalCollateralBase: bigint;
   readonly totalDebtBase: bigint;
   readonly availableBorrowsBase: bigint;
@@ -96,7 +96,7 @@ function uint(value: unknown): bigint {
   return value;
 }
 
-export function assertUsdBase(currency: unknown, unit: unknown): void {
+function assertUsdBase(currency: unknown, unit: unknown): void {
   if (!sameAddress(currency, ZeroAddress) || unit !== USD_UNIT) {
     throw new IgraPriceError("Unsupported oracle base denomination: expected USD / 1e8");
   }
@@ -217,7 +217,7 @@ export async function consumeSignedPrices(
   return { offered: applied.offered, prices: decoded.prices, errors: new Map([...applied.errors, ...decoded.errors]) };
 }
 
-export interface StoredBaseOptions extends IgraReadOptions {
+interface StoredBaseOptions extends IgraReadOptions {
   /** Block to read at; the latest block when absent. */
   readonly blockTag?: number;
 }

@@ -79,7 +79,7 @@ describe("igra boundary: error text", () => {
       code: "CALL_EXCEPTION",
       data: stub.UNKNOWN_ERROR,
     });
-    assert.equal(igraErrorText(error), "contract call reverted: custom error 0x2730eb48");
+    assert.equal(igraErrorText(error), `contract call reverted: custom error ${stub.UNKNOWN_ERROR}`);
   });
 
   it("reports a socket failure as unreachable and anything unknown by category", () => {

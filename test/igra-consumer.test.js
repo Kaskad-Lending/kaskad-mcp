@@ -90,7 +90,7 @@ describe("freshIgraAccountData", () => {
     const { outcome } = await readAccount(t, { arrange: (state) => (state.wrapperRevertData = stub.UNKNOWN_ERROR) });
     const error = await outcome.then(() => null, (reason) => reason);
     assert.ok(error instanceof IgraPriceError);
-    assert.equal(error.message, "wrapper reverted: custom error 0x2730eb48");
+    assert.equal(error.message, `wrapper reverted: custom error ${stub.UNKNOWN_ERROR}`);
   });
 
   it("throws when the RPC has moved to another chain", async (t) => {

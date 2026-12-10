@@ -37,8 +37,8 @@ const NOW = 1_900_000_000n;
 const USD_UNIT = 10n ** 8n;
 /** Fast limits for in-process reads. */
 const TIMEOUTS = { rpcMs: 2_000, priceServiceMs: 2_000, callMs: 5_000 };
-/** Revert data of an error outside the known set, reported only by its selector. */
-const UNKNOWN_ERROR = "0x2730eb48";
+/** Synthetic revert data that no ABI in this repository decodes, reported only by its selector. */
+const UNKNOWN_ERROR = "0xffffffff";
 
 /** Mainnet env with fake contracts and unreachable endpoints; `overrides` win, undefined deletes. */
 function igraEnv(overrides = {}) {
@@ -212,14 +212,18 @@ function createChain() {
     consumerPrices: new Map(),
     // Lower-case reserve addresses the consumer leaves out.
     omitReserves: new Set(),
-    // Lower-case token addresses whose stored getAssetPrice reverts.
-    storedPriceReverts: new Set(),
-    storedAccountReverts: false,
+    // Lower-case token address → revert data of its stored getAssetPrice.
+    storedPriceReverts: new Map(),
+    // Revert data of the pool's getUserAccountData; null answers it.
+    storedAccountRevert: null,
     rewardsReverts: false,
     // Selectors of eth_calls never answered, nor is any batch holding one.
     silentSelectors: new Set(),
-    // On the first eth_call: drop every connection and refuse new ones for this many milliseconds.
+    // Selectors of eth_calls whose connection is closed unanswered, as is that of any batch holding one.
+    droppedSelectors: new Set(),
+    // On the first request `outageStarts(items)` accepts: drop every connection and refuse new ones for this many milliseconds.
     outageMs: 0,
+    outageStarts: (items) => items.some((item) => item.method === "eth_call"),
     outages: 0,
     // { method, to, selector, blockTag } per JSON-RPC request.
     requests: [],
@@ -295,7 +299,8 @@ function callPriceOracle(chain, data) {
   const asset = assetAt(chain, call.args[0]);
   if (call.name === "getSourceOfAsset") return ORACLE_ABI.encodeFunctionResult(call.name, [asset?.feed ?? ZeroAddress]);
   const price = sameAddress(call.args[0], chain.kskd) ? chain.kskdPrice : asset?.storedPrice;
-  if (price === undefined || chain.storedPriceReverts.has(call.args[0].toLowerCase())) throw new Revert("0x");
+  const revert = chain.storedPriceReverts.get(call.args[0].toLowerCase());
+  if (price === undefined || revert !== undefined) throw new Revert(revert ?? "0x");
   return ORACLE_ABI.encodeFunctionResult(call.name, [price]);
 }
 
@@ -303,7 +308,7 @@ function callPool(chain, data) {
   const call = parseCall(POOL_ABI, data);
   if (call.name === "getReservesList") return POOL_ABI.encodeFunctionResult(call.name, [chain.assets.map((asset) => asset.address)]);
   if (call.name === "getUserAccountData") {
-    if (chain.storedAccountReverts) throw new Revert("0x");
+    if (chain.storedAccountRevert !== null) throw new Revert(chain.storedAccountRevert);
     return POOL_ABI.encodeFunctionResult(call.name, chain.storedAccount);
   }
   const asset = call.name === "getReserveData" ? assetAt(chain, call.args[0]) : undefined;
@@ -442,12 +447,15 @@ async function startRpc(chain) {
     const items = Array.isArray(body) ? body : [body];
     for (const item of items) logRequest(chain, item);
     const hasCall = items.some((item) => item.method === "eth_call");
-    const silenced = items.some(
-      (item) => item.method === "eth_call" && chain.silentSelectors.has(String(item.params?.[0]?.data).slice(0, 10))
-    );
+    const callsAny = (selectors) =>
+      items.some((item) => item.method === "eth_call" && selectors.has(String(item.params?.[0]?.data).slice(0, 10)));
     // A silent node accepts the request and never answers.
-    if (chain.silent || (chain.silentCalls && hasCall) || silenced) return;
-    if (chain.outageMs > 0 && hasCall) {
+    if (chain.silent || (chain.silentCalls && hasCall) || callsAny(chain.silentSelectors)) return;
+    if (callsAny(chain.droppedSelectors)) {
+      request.socket.destroy();
+      return;
+    }
+    if (chain.outageMs > 0 && chain.outageStarts(items)) {
       const refuseMs = chain.outageMs;
       chain.outageMs = 0;
       chain.outages += 1;
@@ -513,10 +521,7 @@ function toolCode(calls, { timeouts = TIMEOUTS, endpoints } = {}) {
 }
 
 /**
- * Chain and price service stand-ins for one test; `arrange` edits the chain, `payload(chain)` or `priceReply`
- * sets the price service reply. Resolves to { chain, rpc, service, options, read, env, runTools }:
- * `env(overrides)` points the config at the stand-ins; `runTools(calls, { env, timeouts, endpoints, prelude })`
- * runs `prelude` and then `toolCode` in a child.
+ * Chain and price service stand-ins for one test; `arrange` edits the chain, `env()` points the config at them, `runTools(calls)` runs `toolCode` in a child.
  */
 async function startIgra(t, { arrange, payload = signedPayload, priceReply, timeouts = TIMEOUTS } = {}) {
   const { freshIgraUpdates } = require(path.join(DIST, "igra-prices.js"));
@@ -597,16 +602,13 @@ module.exports = {
   KSKD,
   LOOPBACK_GUARD,
   NOW,
-  POOL,
   POOL_ADDRESSES_PROVIDER,
   PRICE_ORACLE,
   SIGNED_ORACLE,
-  SIGNER,
   STALE_OBSERVATION,
   STRATEGY_ABI,
   TIMEOUTS,
   UI_ABI,
-  UI_POOL_DATA_PROVIDER,
   UNKNOWN_ERROR,
   UNREACHABLE_URL,
   USD_UNIT,

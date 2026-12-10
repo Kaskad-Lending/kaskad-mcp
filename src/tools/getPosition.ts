@@ -29,7 +29,7 @@ export enum HealthFactorSentinel {
   Infinite = "∞",
 }
 
-export interface PositionEntry {
+interface PositionEntry {
   asset: string;
   address: string;
   supplied: number | null;
@@ -45,7 +45,7 @@ export interface PositionEntry {
 }
 
 /** Account-level values of `getUserAccountData`; every field is null when the account read failed. */
-export interface AccountSummary {
+interface AccountSummary {
   totalCollateralUSD: number | null;
   totalDebtUSD: number | null;
   availableBorrowsUSD: number | null;
@@ -65,7 +65,7 @@ export interface Eligibility {
   note: string;
 }
 
-export interface StakingPosition {
+interface StakingPosition {
   stKSKDVault: string;
   stakedKSKD: number | null;
   note: string;
@@ -86,12 +86,12 @@ export interface PositionResult extends AccountSummary {
   staking: StakingPosition;
 }
 
-export interface PositionInputError { error: string; details: string }
+interface PositionInputError { error: string; details: string }
 
 /** Market rates `aggregatePositionYield` needs; a subset of `MarketData`. */
-export interface MarketRates { address: string; supplyAPY: number | null; borrowAPY: number | null }
+interface MarketRates { address: string; supplyAPY: number | null; borrowAPY: number | null }
 
-export interface PositionYield { avgSupplyAPY: number; netPositionAPY: number; gaps: ReadGap[] }
+interface PositionYield { avgSupplyAPY: number; netPositionAPY: number; gaps: ReadGap[] }
 
 /** Convert base-8 Aave value → human USD */
 export function baseToUSD(val: bigint): number {

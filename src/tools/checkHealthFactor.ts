@@ -13,8 +13,8 @@ export enum AlertLevel {
   NoPosition = "no_position",
 }
 
-export const CRITICAL_HF = 1.05;
-export const DANGER_HF = 1.2;
+const CRITICAL_HF = 1.05;
+const DANGER_HF = 1.2;
 
 export interface HealthFactorResult {
   address: string;
@@ -34,9 +34,9 @@ export interface HealthFactorResult {
   gaps: ReadGap[];
 }
 
-export interface HealthFactorRequest { walletAddress?: string; address?: string; threshold?: number }
+interface HealthFactorRequest { walletAddress?: string; address?: string; threshold?: number }
 
-export interface HealthFactorError { error: string; details: string | ReadGap[] | HealthFactorRequest }
+interface HealthFactorError { error: string; details: string | ReadGap[] | HealthFactorRequest }
 
 /**
  * Alert level of a read position against `threshold`.

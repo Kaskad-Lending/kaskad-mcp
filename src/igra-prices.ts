@@ -46,7 +46,7 @@ export interface SignedUpdate {
   signer: string;
 }
 
-export interface IgraAssetPrice {
+interface IgraAssetPrice {
   /** USD price with 8 decimals as the consumer reports it. */
   readonly price: bigint;
   /** FreshSigned only when the consumer reports exactly the signed price. */

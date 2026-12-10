@@ -9,6 +9,7 @@ const ALL_TOOLS = [["getMarkets"], ["getPosition", stub.USER], ["checkHealthFact
 const STALE_REASON = "updatePrice reverted: StaleObservation";
 const WRAPPER_MISSING = "Igra wrapper address not configured";
 const GET_ASSET_PRICE = id("getAssetPrice(address)").slice(0, 10);
+const GET_USER_ACCOUNT_DATA = id("getUserAccountData(address)").slice(0, 10);
 
 /** Answers of `calls` from a child behind the loopback guard; fails on a refused connection or a crash. */
 async function answers(igra, calls, options) {
@@ -231,7 +232,7 @@ describe("igra tools: unavailable values", () => {
   it("marks only CBBTC partial with priceSource and priceUSD gaps when it has neither price, naming its address in the oracle reason", async (t) => {
     const igra = await stub.startIgra(t, {
       payload: payloadWithout(3),
-      arrange: (chain) => chain.storedPriceReverts.add(CBBTC.toLowerCase()),
+      arrange: (chain) => chain.storedPriceReverts.set(CBBTC.toLowerCase(), "0x"),
     });
     const [markets] = await answers(igra, [["getMarkets"]]);
 
@@ -258,8 +259,8 @@ describe("igra tools: unavailable values", () => {
     const igra = await stub.startIgra(t, {
       payload: payloadWithout(0),
       arrange: (chain) => {
-        chain.storedPriceReverts.add(USDC.toLowerCase());
-        chain.storedAccountReverts = true;
+        chain.storedPriceReverts.set(USDC.toLowerCase(), "0x");
+        chain.storedAccountRevert = "0x";
       },
     });
     const [result, health] = await answers(igra, [["getPosition", stub.USER], ["checkHealthFactor", stub.USER, 1.5]]);
@@ -278,6 +279,36 @@ describe("igra tools: unavailable values", () => {
     assert.ok(health.details.length > 0);
     assert.deepEqual(health.details, result.gaps);
   });
+
+  const storedFailures = [
+    ["a revert with known error data", stub.STALE_OBSERVATION, "contract call reverted: StaleObservation"],
+    ["a revert with unknown error data", stub.UNKNOWN_ERROR, `contract call reverted: custom error ${stub.UNKNOWN_ERROR}`],
+    ["a revert without data", "0x", "contract call reverted: revert without data"],
+    ["a dropped connection", null, "fetch failed"],
+  ];
+  for (const [name, data, reason] of storedFailures) {
+    it(`reports ${name} of the stored price and account reads as "${reason}" in market, oracle and accountData reasons`, async (t) => {
+      const igra = await stub.startIgra(t, {
+        payload: payloadWithout(0),
+        arrange: (chain) => {
+          if (data === null) {
+            chain.droppedSelectors.add(GET_ASSET_PRICE);
+            chain.droppedSelectors.add(GET_USER_ACCOUNT_DATA);
+          } else {
+            chain.storedPriceReverts.set(USDC.toLowerCase(), data);
+            chain.storedAccountRevert = data;
+          }
+        },
+      });
+      const [markets, result, health] = await answers(igra, ALL_TOOLS);
+      const gap = (field) => ({ field, reason, ...(data === null ? {} : { data }) });
+
+      assert.deepEqual(market(markets, USDC).gaps, [{ field: "priceSource", reason: "no signed price for asset" }, gap("priceUSD")]);
+      assert.deepEqual(markets.oracle, { status: "partial", reason: `USDC (${USDC}): ${reason}` });
+      assert.deepEqual(result.gaps.filter((entry) => entry.field === "accountData"), [gap("accountData")]);
+      assert.deepEqual(health.details, result.gaps);
+    });
+  }
 
   it("keeps get_position fresh-signed without gaps when only a reserve the user does not hold lacks a signed price", async (t) => {
     const igra = await stub.startIgra(t, { payload: payloadWithout(4) });
@@ -329,7 +360,7 @@ describe("igra tools: unavailable values", () => {
 
 describe("igra tools: KSKD price", () => {
   it("reports kskdPriceUSD null without a gap when the KSKD price fails and no rewards accrued", async (t) => {
-    const igra = await stub.startIgra(t, { arrange: (chain) => chain.storedPriceReverts.add(stub.KSKD.toLowerCase()) });
+    const igra = await stub.startIgra(t, { arrange: (chain) => chain.storedPriceReverts.set(stub.KSKD.toLowerCase(), "0x") });
     const [result] = await answers(igra, [["getPosition", stub.USER]]);
     assert.deepEqual(pick(result, ["status", "gaps", "pendingKSKDRewards", "kskdPriceUSD", "netPositionAPYWithEmissions"]), {
       status: "available", gaps: [], pendingKSKDRewards: 0, kskdPriceUSD: null, netPositionAPYWithEmissions: result.netPositionAPY,
@@ -339,7 +370,7 @@ describe("igra tools: KSKD price", () => {
   it("adds an emissionAPY gap when the KSKD price fails and rewards accrued", async (t) => {
     const igra = await stub.startIgra(t, {
       arrange: (chain) => {
-        chain.storedPriceReverts.add(stub.KSKD.toLowerCase());
+        chain.storedPriceReverts.set(stub.KSKD.toLowerCase(), "0x");
         chain.accruedKSKD = 5n * 10n ** 18n;
       },
     });

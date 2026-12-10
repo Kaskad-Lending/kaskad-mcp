@@ -324,7 +324,7 @@ describe("freshIgraUpdates on-chain checks", () => {
       arrange: (state) => state.updateReverts.set(state.assets[2].assetId, stub.UNKNOWN_ERROR),
     });
     const result = await read();
-    assertOnlyUnavailable(result, chain, 2, /^updatePrice reverted: custom error 0x2730eb48$/);
+    assertOnlyUnavailable(result, chain, 2, new RegExp(`^updatePrice reverted: custom error ${stub.UNKNOWN_ERROR}$`));
     const message = result.errors.get(keyOf(chain.assets[2]));
     assert.equal(message.includes("abab"), false);
     assert.equal(message.includes(UPDATE_PRICE), false);
@@ -353,7 +353,7 @@ describe("freshIgraUpdates consumer step", () => {
     const { chain, read } = await stub.startIgra(t, {
       arrange: (state) => state.rejectAssetIds.set(state.assets[1].assetId, stub.UNKNOWN_ERROR),
     });
-    assertOnlyUnavailable(await read(), chain, 1, /^wrapper rejected signed price: custom error 0x2730eb48$/);
+    assertOnlyUnavailable(await read(), chain, 1, new RegExp(`^wrapper rejected signed price: custom error ${stub.UNKNOWN_ERROR}$`));
   });
 
   it("stops after one wrapper call per asset when the wrapper rejects them all", async (t) => {

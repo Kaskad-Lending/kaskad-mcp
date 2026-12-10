@@ -17,7 +17,7 @@ function readInChild(options = {}) {
 const LOAD_CONFIG = `
   try {
     const config = require(require("node:path").join(DIST, "config.js"));
-    report({ loaded: true, chainId: config.CHAIN_ID });
+    report({ loaded: true, chainId: config.CHAIN_ID, signedPricesUrl: config.IGRA_ENDPOINTS.signedPricesUrl });
   } catch (error) {
     report({ loaded: false, message: error.message });
   }
@@ -47,7 +47,7 @@ describe("igra config: KASKAD_CHAIN_ID", () => {
 
   it("loads a positive integer chain id as a number", async () => {
     const child = await stub.runChild(LOAD_CONFIG, stub.igraEnv({ KASKAD_CHAIN_ID: "38833" }));
-    assert.deepEqual(child.report, { loaded: true, chainId: 38833 });
+    assert.deepEqual(child.report, { loaded: true, chainId: 38833, signedPricesUrl: stub.UNREACHABLE_URL });
   });
 
   it("disables signed prices for every asset on mainnet with another chain id, without a request", async (t) => {
@@ -116,6 +116,21 @@ describe("igra config: wrapper and price service", () => {
       maxFuture: "300",
     });
   });
+});
+
+describe("igra config: mainnet-only variables on testnet", () => {
+  const malformed = [
+    ["KASKAD_CHAIN_ID", "abc"],
+    ["KASKAD_CHAIN_ID", ""],
+    ["KASKAD_SIGNED_PRICES_URL", "not a url"],
+    ["KASKAD_SIGNED_PRICES_URL", "ftp://prices.invalid/prices"],
+  ];
+  for (const [name, raw] of malformed) {
+    it(`loads testnet with ${name}=${JSON.stringify(raw)} and uses the built-in value`, async () => {
+      const child = await stub.runChild(LOAD_CONFIG, stub.igraEnv({ KASKAD_NETWORK: undefined, [name]: raw }));
+      assert.deepEqual(child.report, { loaded: true, chainId: 38836, signedPricesUrl: "https://nuntius.kaskad.live/prices" });
+    });
+  }
 });
 
 describe("igra config: process lifetime", () => {

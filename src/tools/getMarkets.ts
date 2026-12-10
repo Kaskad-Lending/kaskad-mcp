@@ -16,7 +16,7 @@ export const SIGNED_PRICES_EXPECTED = CHAIN_ID === IGRA_MAINNET_CHAIN_ID;
 const SIGNED_PRICE_NOT_APPLIED = "signed price not applied";
 
 /** Price of one asset under the fallback policy. */
-export interface AssetPrice {
+interface AssetPrice {
   priceUSD: number | null;
   priceSource: PriceSource;
   /** Signing time of a fresh-signed price; null otherwise. */
@@ -41,7 +41,7 @@ export interface MarketsResult {
   oracle: { status: OracleStatus; reason: string | null };
   markets: MarketData[];
 }
-export interface MarketsFailure { error: string; rpc: string; detail: string }
+interface MarketsFailure { error: string; rpc: string; detail: string }
 
 export function rayToAPY(rateBig: bigint): number { return Number((rateBig * 10_000n) / RAY_PERCENT) / 10_000; }
 
@@ -57,7 +57,7 @@ const pool = new PoolContract(CONTRACTS.poolProxy);
 const oracle = new OracleContract(CONTRACTS.priceOracle);
 
 /** Stored-oracle price of `asset` in USD with 8 decimals; rejects non-positive values. */
-export async function readStoredPrice(asset: string): Promise<bigint> {
+async function readStoredPrice(asset: string): Promise<bigint> {
   const value = await oracle.getAssetPrice(asset);
   if (value <= 0n) throw new Error("Oracle returned non-positive price");
   return value;
@@ -135,7 +135,7 @@ export class PriceContext {
   }
 }
 
-export interface MarketsOptions extends FreshIgraOptions {
+interface MarketsOptions extends FreshIgraOptions {
   /** Prices this tool call already read, covering every market; read here when absent. */
   readonly prices?: PriceContext;
 }

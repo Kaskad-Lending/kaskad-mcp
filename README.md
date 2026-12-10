@@ -94,8 +94,8 @@ The Igra server (`dist/index.js`) serves one network per process. `KASKAD_NETWOR
 | Variable | Network | Effect |
 |----------|---------|--------|
 | `KASKAD_NETWORK` | both | `mainnet` selects Igra Mainnet; anything else selects the testnet. |
-| `KASKAD_CHAIN_ID` | mainnet | Expected chain id, default 38833. Signed prices are requested only for 38833. A value that is not a positive integer stops the server on either network. |
-| `KASKAD_SIGNED_PRICES_URL` | mainnet | Signed price service, default `https://nuntius.kaskad.live/prices`. A value that is not an http(s) URL stops the server on either network. |
+| `KASKAD_CHAIN_ID` | mainnet | Expected chain id, default 38833. Signed prices are requested only for 38833. On mainnet a value that is not a positive integer stops the server; the testnet does not read it. |
+| `KASKAD_SIGNED_PRICES_URL` | mainnet | Signed price service, default `https://nuntius.kaskad.live/prices`. On mainnet a value that is not an http(s) URL stops the server; the testnet does not read it. |
 | `KASKAD_CONTRACT_UI_DATA_PROVIDER_WRAPPER` | both | UiDataProviderWrapper address, used for signed prices on mainnet. Mainnet default `0x072f25f17f8b31a77e7B0e0E4ec10a3E1d75cd1e`; no testnet default. |
 | `KASKAD_RPC_URL`, `KASKAD_SUBGRAPH_URL`, `KASKAD_DAPP_URL`, `KASKAD_EXPLORER_URL`, `KASKAD_DOCS_URL` | mainnet | Endpoint overrides. |
 | `KASKAD_CONTRACT_PRICE_ORACLE`, `KASKAD_CONTRACT_POOL_PROXY`, `KASKAD_CONTRACT_POOL_ADDRESSES_PROVIDER`, `KASKAD_CONTRACT_UI_POOL_DATA_PROVIDER`, `KASKAD_CONTRACT_REWARDS_CONTROLLER`, `KASKAD_CONTRACT_ACTIVITY_TRACKER`, `KASKAD_CONTRACT_KASKAD_STRATEGY`, `KASKAD_CONTRACT_ST_KSKD_VAULT`, `KASKAD_CONTRACT_GOVERNOR`, `KASKAD_CONTRACT_EMISSION_MANAGER`, `KASKAD_CONTRACT_EMISSION_VAULT`, `KASKAD_CONTRACT_WRAPPED_TOKEN_GATEWAY` | mainnet | Contract address overrides. |

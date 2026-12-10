@@ -82,8 +82,9 @@ const TESTNET = {
 // ─── Mainnet — Igra Mainnet (chain ID 38833) ────────────────────────────────
 // Addresses sourced from https://reactor.kaskad.live/api/setup/igra_mainnet
 // (updated 2026-05-27). Env vars can override any value at runtime.
+// Built on mainnet only, so testnet neither reads nor validates these variables.
 
-const MAINNET = {
+const MAINNET = NETWORK !== "mainnet" ? null : {
   CHAIN_ID: positiveIntegerFromEnv("KASKAD_CHAIN_ID", IGRA_MAINNET_CHAIN_ID),
   RPC_URL: process.env.KASKAD_RPC_URL ?? "https://rpc.igralabs.com:8545",
   SUBGRAPH_URL: process.env.KASKAD_SUBGRAPH_URL ?? "https://kaskad.live/subgraphs/name/igra-mainnet-aave-v3",
@@ -121,7 +122,7 @@ const MAINNET = {
 
 // ─── Active config export ────────────────────────────────────────────────────
 
-const _cfg = NETWORK === "mainnet" ? MAINNET : TESTNET;
+const _cfg = MAINNET ?? TESTNET;
 
 export const CHAIN_ID = _cfg.CHAIN_ID;
 export const RPC_URL = _cfg.RPC_URL;
@@ -147,8 +148,9 @@ export const IS_TESTNET = NETWORK !== "mainnet";
 
 // ─── Igra signed prices ──────────────────────────────────────────────────────
 
-/** Price service of signed updates; used on Igra Mainnet only. */
-export const SIGNED_PRICES_URL = httpUrlFromEnv("KASKAD_SIGNED_PRICES_URL", DEFAULT_SIGNED_PRICES_URL);
+/** Price service of signed updates; the variable is read and validated on Igra Mainnet only. */
+const SIGNED_PRICES_URL =
+  MAINNET === null ? DEFAULT_SIGNED_PRICES_URL : httpUrlFromEnv("KASKAD_SIGNED_PRICES_URL", DEFAULT_SIGNED_PRICES_URL);
 
 export interface IgraEndpoints {
   readonly rpcUrl: string;
