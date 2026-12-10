@@ -116,6 +116,20 @@ describe("igra mcp: stdio entry point", () => {
     for (const line of lines) assert.equal(JSON.parse(line).jsonrpc, "2.0", line);
     assert.deepEqual(stub.refusedConnections(server.out.stderr), []);
   });
+
+  it("names the configured network, and not the other one, in the getMarkets, getPosition and checkHealthFactor descriptions", async (t) => {
+    const readTools = ["getMarkets", "getPosition", "checkHealthFactor"];
+    const networks = [["mainnet", "Igra Mainnet", "Igra Galleon Testnet"], [undefined, "Igra Galleon Testnet", "Igra Mainnet"]];
+    const named = [];
+    for (const [network, label, other] of networks) {
+      const server = startServer(t, stub.igraEnv({ KASKAD_NETWORK: network, MCP_HEALTH_PORT: "0" }));
+      const { result } = await server.request("tools/list", {});
+      for (const tool of result.tools.filter((entry) => readTools.includes(entry.name))) {
+        named.push([tool.name, tool.description.includes(label), tool.description.includes(other)]);
+      }
+    }
+    assert.deepEqual(named, networks.flatMap(() => readTools.map((name) => [name, true, false])));
+  });
 });
 
 describe("igra mcp: test discovery", () => {

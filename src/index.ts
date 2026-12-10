@@ -16,6 +16,7 @@ import { getEmissions, getUserRewards } from "./tools/getTokenomics.js";
 import { stakeKSKD, unstakeKSKD, getStakingInfo } from "./tools/manageStaking.js";
 import { checkHealthFactor } from "./tools/checkHealthFactor.js";
 import { claimKSKDRewards } from "./tools/claimRewards.js";
+import { NETWORK_LABEL } from "./config.js";
 
 // ─── Tool definitions ──────────────────────────────────────────────────────────
 
@@ -95,8 +96,12 @@ const TOOLS: Tool[] = [
   {
     name: "getMarkets",
     description:
-      "Returns the current state of all Kaskad Protocol lending markets on the Igra Galleon Testnet. " +
-      "Includes supply/borrow APY, total supply/borrow in USD, utilization rate, and available liquidity for each asset.",
+      `Returns the current state of the Kaskad Protocol lending markets of the configured tokens on ${NETWORK_LABEL}. ` +
+      "Includes supply/borrow APY, total supply/borrow in tokens and USD, utilization rate, and available liquidity for each asset. " +
+      "status is available, or partial when a value was not read; gaps lists each such value as {field, reason}. " +
+      "null means not read, never zero. priceSource per market: fresh-signed (signed price applied in a simulation; " +
+      "priceTimestamp and priceAgeSeconds set), stored (price already on chain) or unavailable (USD values null); " +
+      "signedPriceError says why a market is not fresh-signed. A result with an error key holds no market data.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -106,8 +111,12 @@ const TOOLS: Tool[] = [
   {
     name: "getPosition",
     description:
-      "Returns a wallet's current lending/borrowing position on Kaskad Protocol. " +
-      "Includes total collateral, total debt, available borrows, health factor, and per-asset breakdown.",
+      `Returns a wallet's current lending/borrowing position on Kaskad Protocol on ${NETWORK_LABEL}. ` +
+      "Includes total collateral, total debt, available borrows, health factor, and per-asset breakdown. " +
+      "status is available, or partial when a value was not read; gaps (account level and per position) list each such value. " +
+      "null means not read, never zero. accountPriceSource says how the account totals and health factor were valued: " +
+      "fresh-signed, stored, or unavailable (all null); each position carries its own priceSource. " +
+      "A result with an error key is a failed read, not a position: do not act on its health factor.",
     inputSchema: {
       type: "object",
       properties: {
@@ -249,9 +258,12 @@ const TOOLS: Tool[] = [
   {
     name: "checkHealthFactor",
     description:
-      "Check a wallet's health factor against a threshold. Returns alert:true if HF is below threshold. " +
+      `Check a wallet's health factor on ${NETWORK_LABEL} against a threshold above 1.0 and at most 10 (default 1.5). ` +
+      "Returns alert:true if HF is below threshold. " +
       "Use in agent monitoring loops: call on a cron interval and trigger repay() or supply() when alert:true. " +
-      "Alert levels: safe | warning (below threshold) | danger (HF < 1.2) | critical (HF < 1.05, liquidation imminent).",
+      "Alert levels: safe | warning (below threshold) | danger (HF < 1.2) | critical (HF < 1.05, liquidation imminent) | " +
+      "no_position (no debt, HF \"∞\"). status and accountPriceSource come from getPosition; gaps holds its account and position gaps. " +
+      "A result with an error key has no health factor: do not act on it and do not read it as safe.",
     inputSchema: {
       type: "object",
       properties: {
