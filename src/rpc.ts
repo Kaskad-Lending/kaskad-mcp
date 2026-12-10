@@ -71,18 +71,14 @@ export async function callFunction(
   return iface.decodeFunctionResult(funcName, result) as unknown[];
 }
 
+export interface CallFailure { error: string; detail: string; data?: string; rpc: string }
+
 /** Preserve read failures without misdiagnosing contract reverts as RPC outages. */
-export async function safeCall<T>(
-  fn: () => Promise<T>
-): Promise<T | { error: string; rpc: string; detail: string; data?: string }> {
+export async function safeCall<T>(fn: () => Promise<T>): Promise<T | CallFailure> {
   try {
     return await fn();
   } catch (err) {
-    return {
-      error: "On-chain read failed",
-      detail: readError(err).reason,
-      ...(readError(err).data ? { data: readError(err).data } : {}),
-      rpc: RPC_URL,
-    };
+    const { reason, data } = readError(err);
+    return { error: "On-chain read failed", detail: reason, ...(data ? { data } : {}), rpc: RPC_URL };
   }
 }

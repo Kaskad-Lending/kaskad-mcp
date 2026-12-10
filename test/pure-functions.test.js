@@ -1,7 +1,7 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { rayToAPY, toUSD } = require("../dist/tools/getMarkets.js");
+const { rayToAPY, utilizationRate } = require("../dist/tools/getMarkets.js");
 const { baseToUSD, wadToHF } = require("../dist/tools/getPosition.js");
 
 describe("rayToAPY", () => {
@@ -33,31 +33,28 @@ describe("rayToAPY", () => {
   });
 });
 
-describe("toUSD", () => {
-  it("converts 1 USDC (6 dec) at $1 to 1 USD", () => {
-    const amount = 1_000_000n; // 1 USDC (6 decimals)
-    const price = 100_000_000n; // $1 with 8 decimals
-    assert.equal(toUSD(amount, price, 6), 1);
+describe("utilizationRate", () => {
+  it("returns null when supplied or borrowed is unknown", () => {
+    assert.equal(utilizationRate(null, 1n), null);
+    assert.equal(utilizationRate(1n, null), null);
   });
 
-  it("converts 1 WETH (18 dec) at $3000 to 3000 USD", () => {
-    const amount = 10n ** 18n;
-    const price = 300_000_000_000n; // $3000 with 8 decimals
-    assert.equal(toUSD(amount, price, 18), 3000);
+  it("returns 0 without borrows, including an empty reserve", () => {
+    assert.equal(utilizationRate(1000n, 0n), 0);
+    assert.equal(utilizationRate(0n, 0n), 0);
   });
 
-  it("converts 0.5 WBTC (8 dec) at $60000", () => {
-    const amount = 50_000_000n; // 0.5 WBTC (8 decimals)
-    const price = 6_000_000_000_000n; // $60000 with 8 decimals
-    assert.equal(toUSD(amount, price, 8), 30000);
+  it("caps at 1 when borrowed exceeds supplied", () => {
+    assert.equal(utilizationRate(1000n * 10n ** 6n, 1100n * 10n ** 6n), 1);
+    assert.equal(utilizationRate(0n, 5n), 1);
   });
 
-  it("returns 0 for zero amount", () => {
-    assert.equal(toUSD(0n, 100_000_000n, 18), 0);
+  it("rounds to 4 decimals", () => {
+    assert.equal(utilizationRate(3n, 2n), 0.6667);
   });
 
-  it("returns 0 for zero price", () => {
-    assert.equal(toUSD(10n ** 18n, 0n, 18), 0);
+  it("rounds an 8-decimals reserve of raw 1505371705 to 4 decimals", () => {
+    assert.equal(utilizationRate(1505371705n, 1000000000n), 0.6643);
   });
 });
 
@@ -80,8 +77,8 @@ describe("baseToUSD", () => {
 });
 
 describe("wadToHF", () => {
-  it("returns 'N/A' for zero", () => {
-    assert.equal(wadToHF(0n), "N/A");
+  it("returns 0 for zero (debt with no liquidation-weighted collateral)", () => {
+    assert.equal(wadToHF(0n), 0);
   });
 
   it("returns '∞' for very large values", () => {

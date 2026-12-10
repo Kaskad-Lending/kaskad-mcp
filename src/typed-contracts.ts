@@ -102,11 +102,6 @@ export class OracleContract {
     const [price] = await callFunction(ORACLE_ABI, this.address, "getAssetPrice", [asset]);
     return price as bigint;
   }
-
-  async getAssetsPrices(assets: string[]): Promise<bigint[]> {
-    const [prices] = await callFunction(ORACLE_ABI, this.address, "getAssetsPrices", [assets]);
-    return prices as bigint[];
-  }
 }
 
 // ─── ERC20 ───────────────────────────────────────────────────────────────────

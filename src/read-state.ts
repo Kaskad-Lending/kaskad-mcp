@@ -1,9 +1,18 @@
 /** Read-side gaps are data, never fabricated balances or RPC outage diagnoses. */
+export enum ReadStatus {
+  Available = "available",
+  Partial = "partial",
+}
 export interface ReadGap { field: string; reason: string; data?: string; }
+/** Longest gap reason returned; longer messages are cut and end with "…". */
+export const MAX_REASON_LENGTH = 300;
+/** Failure text and revert data of a read; prefers the ethers short message over its call dump. */
 export function readError(error: unknown): { reason: string; data?: string } {
-  const e = error as { message?: string; data?: unknown; info?: { error?: { data?: unknown } } };
+  const e = error as { shortMessage?: unknown; message?: unknown; data?: unknown; info?: { error?: { data?: unknown } } };
   const data = typeof e?.data === "string" ? e.data : e?.info?.error?.data;
-  return { reason: e?.message ?? String(error), ...(typeof data === "string" ? { data } : {}) };
+  const message = typeof e?.shortMessage === "string" ? e.shortMessage : typeof e?.message === "string" ? e.message : String(error);
+  const reason = message.length > MAX_REASON_LENGTH ? message.slice(0, MAX_REASON_LENGTH - 1) + "…" : message;
+  return { reason, ...(typeof data === "string" ? { data } : {}) };
 }
 export async function readField<T>(field: string, gaps: ReadGap[], read: () => Promise<T>): Promise<T | null> {
   try { return await read(); }
