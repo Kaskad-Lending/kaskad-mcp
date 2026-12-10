@@ -16,7 +16,20 @@ const UI_POOL_DATA_PROVIDER = fakeAddress("c4");
 const WRAPPER = fakeAddress("c5");
 const SIGNED_ORACLE = fakeAddress("c6");
 const SIGNER = fakeAddress("c7");
+const REWARDS_CONTROLLER = fakeAddress("c8");
+const KASKAD_STRATEGY = fakeAddress("c9");
+const ST_KSKD_VAULT = fakeAddress("ca");
+/** Reward token; priced by the stored oracle, not a reserve. */
+const KSKD = fakeAddress("d6");
 const USER = fakeAddress("a1");
+/** Symbol and decimals of reserves d1..d5, mapped to the configured tokens of the same name. */
+const RESERVE_TOKENS = [
+  ["USDC", 6],
+  ["USDT", 6],
+  ["WETH", 18],
+  ["CBBTC", 8],
+  ["IKAS", 18],
+];
 // Discard port: anything not pointed at a stand-in is refused locally instead of reaching a public endpoint.
 const UNREACHABLE_URL = "http://127.0.0.1:9/";
 /** Fixed wall clock of the in-process tests, in seconds. */
@@ -39,6 +52,11 @@ function igraEnv(overrides = {}) {
     KASKAD_CONTRACT_POOL_ADDRESSES_PROVIDER: POOL_ADDRESSES_PROVIDER,
     KASKAD_CONTRACT_UI_POOL_DATA_PROVIDER: UI_POOL_DATA_PROVIDER,
     KASKAD_CONTRACT_UI_DATA_PROVIDER_WRAPPER: WRAPPER,
+    KASKAD_CONTRACT_REWARDS_CONTROLLER: REWARDS_CONTROLLER,
+    KASKAD_CONTRACT_KASKAD_STRATEGY: KASKAD_STRATEGY,
+    KASKAD_CONTRACT_ST_KSKD_VAULT: ST_KSKD_VAULT,
+    KASKAD_TOKEN_KSKD: KSKD,
+    ...Object.fromEntries(RESERVE_TOKENS.map(([symbol], index) => [`KASKAD_TOKEN_${symbol}`, fakeAddress(`d${index + 1}`)])),
   });
   for (const [name, value] of Object.entries(overrides)) {
     if (value === undefined) delete env[name];
@@ -60,8 +78,18 @@ const PRICE_UPDATES =
   "(bytes32 assetId,uint256 price,uint256 timestamp,uint8 numSources,bytes32 sourcesHash,bytes signature)[]";
 const ORACLE_ABI = new Interface([
   "function getSourceOfAsset(address) view returns (address)",
+  "function getAssetPrice(address) view returns (uint256)",
   "function BASE_CURRENCY() view returns (address)",
   "function BASE_CURRENCY_UNIT() view returns (uint256)",
+]);
+const POOL_ABI = new Interface(require(path.join(DIST, "abi/Pool.json")));
+const RESERVE_DATA = POOL_ABI.getFunction("getReserveData").outputs[0].components;
+const ERC20_ABI = new Interface(require(path.join(DIST, "abi/ERC20.json")));
+const REWARDS_ABI = new Interface(require(path.join(DIST, "abi/KaskadRewardsController.json")));
+const STRATEGY_ABI = new Interface([
+  "function userEpochState(address) view returns (uint256,uint256,uint256,uint64,uint64,uint64,bool,bool)",
+  "function supplierUptimeThresholdBps() view returns (uint16)",
+  "function borrowerUptimeThresholdBps() view returns (uint16)",
 ]);
 const REGISTRY_ABI = new Interface([
   "function getPriceOracle() view returns (address)",
@@ -99,19 +127,64 @@ class Revert extends Error {
 
 const sameAddress = (left, right) => typeof left === "string" && left.toLowerCase() === right.toLowerCase();
 
-/** Five reserves with signed feeds of one signed oracle; the consumer reports the offered price, else the stored one. */
+const RAY = 10n ** 27n;
+
+/** Reserve `d<index>` with a signed feed, 1M supplied, 250k borrowed, 3% / 5% rates and a 10% reserve factor. */
+function reserveAsset(index, symbol, decimals) {
+  const unit = 10n ** BigInt(decimals);
+  return {
+    address: fakeAddress(`d${index}`),
+    // null: the price oracle has no source for the asset.
+    feed: fakeAddress(`e${index}`),
+    assetId: id(`ASSET${index}/USD`).toLowerCase(),
+    signedPrice: BigInt(index) * 100_000_000n + 1n,
+    storedPrice: BigInt(index) * 100_000_000n,
+    symbol,
+    decimals,
+    aToken: fakeAddress(`${index}a`),
+    debtToken: fakeAddress(`${index}b`),
+    totalSupply: 1_000_000n * unit,
+    totalBorrow: 250_000n * unit,
+    // Balances of every account.
+    supplied: 0n,
+    borrowed: 0n,
+    liquidityRate: (3n * RAY) / 100n,
+    borrowRate: (5n * RAY) / 100n,
+    reserveFactorBps: 1_000n,
+  };
+}
+
+/**
+ * Five reserves with signed feeds of one signed oracle; the consumer reports the offered price, else the stored one.
+ * Every account supplies 1000 USDC and borrows 0.5 WETH.
+ */
 function createChain() {
+  const assets = RESERVE_TOKENS.map(([symbol, decimals], index) => reserveAsset(index + 1, symbol, decimals));
+  assets[0].supplied = 1_000_000_000n;
+  assets[2].borrowed = 5n * 10n ** 17n;
   return {
     chainId: 38833n,
     blockNumber: 2_000_000,
-    assets: [1, 2, 3, 4, 5].map((index) => ({
-      address: fakeAddress(`d${index}`),
-      // null: the price oracle has no source for the asset.
-      feed: fakeAddress(`e${index}`),
-      assetId: id(`ASSET${index}/USD`).toLowerCase(),
-      signedPrice: BigInt(index) * 100_000_000n + 1n,
-      storedPrice: BigInt(index) * 100_000_000n,
-    })),
+    // Added to the block number after each eth_blockNumber.
+    blockStep: 0,
+    assets,
+    contracts: {
+      wrapper: WRAPPER,
+      priceOracle: PRICE_ORACLE,
+      poolAddressesProvider: POOL_ADDRESSES_PROVIDER,
+      pool: POOL,
+      rewardsController: REWARDS_CONTROLLER,
+      kaskadStrategy: KASKAD_STRATEGY,
+      stKSKDVault: ST_KSKD_VAULT,
+    },
+    kskd: KSKD,
+    kskdPrice: 5_000_000n,
+    // Pool's own getUserAccountData; `account` is the wrapper's signed valuation.
+    storedAccount: [9_000_000_000n, 4_000_000_000n, 2_000_000_000n, 8_000n, 7_500n, 15n * 10n ** 17n],
+    accruedKSKD: 0n,
+    epochState: [7n, 0n, 0n, 1_800_000_000n, 0n, 0n, true, false],
+    uptimeThresholdsBps: [8_000n, 9_000n],
+    stakedShares: 15n * 10n ** 17n,
     signers: new Set([SIGNER.toLowerCase()]),
     feedOracle: SIGNED_ORACLE,
     wrapperOracle: SIGNED_ORACLE,
@@ -139,6 +212,12 @@ function createChain() {
     consumerPrices: new Map(),
     // Lower-case reserve addresses the consumer leaves out.
     omitReserves: new Set(),
+    // Lower-case token addresses whose stored getAssetPrice reverts.
+    storedPriceReverts: new Set(),
+    storedAccountReverts: false,
+    rewardsReverts: false,
+    // Selectors of eth_calls never answered, nor is any batch holding one.
+    silentSelectors: new Set(),
     // On the first eth_call: drop every connection and refuse new ones for this many milliseconds.
     outageMs: 0,
     outages: 0,
@@ -178,7 +257,7 @@ function reservesResult(chain, offered) {
 }
 
 function callWrapper(chain, data) {
-  const call = WRAPPER_ABI.parseTransaction({ data });
+  const call = parseCall(WRAPPER_ABI, data);
   if (call.name === "oracle") return WRAPPER_ABI.encodeFunctionResult("oracle", [chain.wrapperOracle]);
   if (call.name === "uiDataProvider") {
     return WRAPPER_ABI.encodeFunctionResult("uiDataProvider", [chain.wrapperUiDataProvider]);
@@ -200,16 +279,72 @@ function callWrapper(chain, data) {
   throw new Revert(WRAPPER_ABI.encodeErrorResult("ResultData", [chain.truncateResult ? inner.slice(0, 66) : inner]));
 }
 
+/** Parsed call of `data`; a selector outside `abi` reverts without data, like a contract without that function. */
+function parseCall(abi, data) {
+  const call = abi.parseTransaction({ data });
+  if (call === null) throw new Revert("0x");
+  return call;
+}
+
+const assetAt = (chain, address) => chain.assets.find((candidate) => sameAddress(address, candidate.address));
+
 function callPriceOracle(chain, data) {
-  const call = ORACLE_ABI.parseTransaction({ data });
+  const call = parseCall(ORACLE_ABI, data);
   if (call.name === "BASE_CURRENCY") return ORACLE_ABI.encodeFunctionResult(call.name, [chain.baseCurrency]);
   if (call.name === "BASE_CURRENCY_UNIT") return ORACLE_ABI.encodeFunctionResult(call.name, [chain.baseUnit]);
-  const asset = chain.assets.find((candidate) => sameAddress(call.args[0], candidate.address));
-  return ORACLE_ABI.encodeFunctionResult("getSourceOfAsset", [asset?.feed ?? ZeroAddress]);
+  const asset = assetAt(chain, call.args[0]);
+  if (call.name === "getSourceOfAsset") return ORACLE_ABI.encodeFunctionResult(call.name, [asset?.feed ?? ZeroAddress]);
+  const price = sameAddress(call.args[0], chain.kskd) ? chain.kskdPrice : asset?.storedPrice;
+  if (price === undefined || chain.storedPriceReverts.has(call.args[0].toLowerCase())) throw new Revert("0x");
+  return ORACLE_ABI.encodeFunctionResult(call.name, [price]);
+}
+
+function callPool(chain, data) {
+  const call = parseCall(POOL_ABI, data);
+  if (call.name === "getReservesList") return POOL_ABI.encodeFunctionResult(call.name, [chain.assets.map((asset) => asset.address)]);
+  if (call.name === "getUserAccountData") {
+    if (chain.storedAccountReverts) throw new Revert("0x");
+    return POOL_ABI.encodeFunctionResult(call.name, chain.storedAccount);
+  }
+  const asset = call.name === "getReserveData" ? assetAt(chain, call.args[0]) : undefined;
+  if (asset === undefined) throw new Revert("0x");
+  const fields = {
+    configuration: [asset.reserveFactorBps << 64n],
+    currentLiquidityRate: asset.liquidityRate,
+    currentVariableBorrowRate: asset.borrowRate,
+    aTokenAddress: asset.aToken,
+    variableDebtTokenAddress: asset.debtToken,
+  };
+  const row = RESERVE_DATA.map((component) => fields[component.name] ?? (component.type === "address" ? ZeroAddress : 0n));
+  return POOL_ABI.encodeFunctionResult(call.name, [row]);
+}
+
+/** ERC-20 view values of `to`: a reserve, its aToken or debt token, or the stKSKD vault; null for any other address. */
+function tokenAt(chain, to) {
+  for (const asset of chain.assets) {
+    if (sameAddress(to, asset.address)) return { decimals: asset.decimals, symbol: asset.symbol, totalSupply: 0n, balanceOf: 0n };
+    if (sameAddress(to, asset.aToken)) return { decimals: asset.decimals, symbol: `a${asset.symbol}`, totalSupply: asset.totalSupply, balanceOf: asset.supplied };
+    if (sameAddress(to, asset.debtToken)) return { decimals: asset.decimals, symbol: `d${asset.symbol}`, totalSupply: asset.totalBorrow, balanceOf: asset.borrowed };
+  }
+  if (sameAddress(to, chain.contracts.stKSKDVault)) return { decimals: 18, symbol: "stKSKD", totalSupply: chain.stakedShares, balanceOf: chain.stakedShares };
+  return null;
+}
+
+function callRewards(chain, data) {
+  const call = parseCall(REWARDS_ABI, data);
+  if (call.name !== "getClaimableRewards" || chain.rewardsReverts) throw new Revert("0x");
+  return REWARDS_ABI.encodeFunctionResult(call.name, [[chain.kskd], [chain.accruedKSKD]]);
+}
+
+function callStrategy(chain, data) {
+  const call = parseCall(STRATEGY_ABI, data);
+  if (call.name === "userEpochState") return STRATEGY_ABI.encodeFunctionResult(call.name, chain.epochState);
+  const [supplier, borrower] = chain.uptimeThresholdsBps;
+  return STRATEGY_ABI.encodeFunctionResult(call.name, [call.name === "supplierUptimeThresholdBps" ? supplier : borrower]);
 }
 
 function callSignedOracle(chain, data) {
-  const call = SIGNED_ORACLE_ABI.parseTransaction({ data });
+  const call = parseCall(SIGNED_ORACLE_ABI, data);
   if (call.name === "validSigner") {
     return SIGNED_ORACLE_ABI.encodeFunctionResult("validSigner", [chain.signers.has(call.args[0].toLowerCase())]);
   }
@@ -219,19 +354,29 @@ function callSignedOracle(chain, data) {
 }
 
 function ethCall(chain, to, data) {
-  if (sameAddress(to, WRAPPER)) return callWrapper(chain, data);
-  if (sameAddress(to, PRICE_ORACLE)) return callPriceOracle(chain, data);
-  if (sameAddress(to, POOL_ADDRESSES_PROVIDER)) {
-    const call = REGISTRY_ABI.parseTransaction({ data });
+  const { contracts } = chain;
+  if (sameAddress(to, contracts.wrapper)) return callWrapper(chain, data);
+  if (sameAddress(to, contracts.priceOracle)) return callPriceOracle(chain, data);
+  if (sameAddress(to, contracts.poolAddressesProvider)) {
+    const call = parseCall(REGISTRY_ABI, data);
     const value = call.name === "getPool" ? chain.registryPool : chain.registryOracle;
     return REGISTRY_ABI.encodeFunctionResult(call.name, [value]);
   }
   if (sameAddress(to, SIGNED_ORACLE)) return callSignedOracle(chain, data);
+  if (sameAddress(to, contracts.pool)) return callPool(chain, data);
+  if (sameAddress(to, contracts.rewardsController)) return callRewards(chain, data);
+  if (sameAddress(to, contracts.kaskadStrategy)) return callStrategy(chain, data);
   const asset = chain.assets.find((candidate) => candidate.feed !== null && sameAddress(to, candidate.feed));
   if (asset !== undefined) {
-    const call = FEED_ABI.parseTransaction({ data });
+    const call = parseCall(FEED_ABI, data);
     const value = call.name === "assetId" ? asset.assetId : chain.feedOracle;
     return FEED_ABI.encodeFunctionResult(call.name, [value]);
+  }
+  const token = tokenAt(chain, to);
+  if (token !== null) {
+    const call = parseCall(ERC20_ABI, data);
+    if (!(call.name in token)) throw new Revert("0x");
+    return ERC20_ABI.encodeFunctionResult(call.name, [token[call.name]]);
   }
   throw new Revert("0x");
 }
@@ -252,8 +397,11 @@ function answer(chain, request) {
     switch (request.method) {
       case "eth_chainId":
         return { ...reply, result: chain.rawChainId ?? `0x${chain.chainId.toString(16)}` };
-      case "eth_blockNumber":
-        return { ...reply, result: `0x${chain.blockNumber.toString(16)}` };
+      case "eth_blockNumber": {
+        const block = chain.blockNumber;
+        chain.blockNumber += chain.blockStep;
+        return { ...reply, result: `0x${block.toString(16)}` };
+      }
       case "eth_call":
         return { ...reply, result: ethCall(chain, request.params[0].to, request.params[0].data) };
       default:
@@ -294,8 +442,11 @@ async function startRpc(chain) {
     const items = Array.isArray(body) ? body : [body];
     for (const item of items) logRequest(chain, item);
     const hasCall = items.some((item) => item.method === "eth_call");
+    const silenced = items.some(
+      (item) => item.method === "eth_call" && chain.silentSelectors.has(String(item.params?.[0]?.data).slice(0, 10))
+    );
     // A silent node accepts the request and never answers.
-    if (chain.silent || (chain.silentCalls && hasCall)) return;
+    if (chain.silent || (chain.silentCalls && hasCall) || silenced) return;
     if (chain.outageMs > 0 && hasCall) {
       const refuseMs = chain.outageMs;
       chain.outageMs = 0;
@@ -345,8 +496,27 @@ async function startCountingPriceService(respond) {
 }
 
 /**
+ * Child code that awaits each `[tool, ...args]` of dist/tools in order, passing `{ timeouts, endpoints?, now }` last
+ * with the clock at NOW, and reports the answers.
+ */
+function toolCode(calls, { timeouts = TIMEOUTS, endpoints } = {}) {
+  return `
+    const options = { timeouts: ${JSON.stringify(timeouts)}, ${endpoints ? `endpoints: ${JSON.stringify(endpoints)}, ` : ""}now: () => ${Number(NOW) * 1000} };
+    (async () => {
+      const answers = [];
+      for (const [tool, ...args] of ${JSON.stringify(calls)}) {
+        answers.push(await require(require("node:path").join(DIST, "tools", tool + ".js"))[tool](...args, options));
+      }
+      report(answers);
+    })();
+  `;
+}
+
+/**
  * Chain and price service stand-ins for one test; `arrange` edits the chain, `payload(chain)` or `priceReply`
- * sets the price service reply. Resolves to { chain, rpc, service, options, read }.
+ * sets the price service reply. Resolves to { chain, rpc, service, options, read, env, runTools }:
+ * `env(overrides)` points the config at the stand-ins; `runTools(calls, { env, timeouts, endpoints, prelude })`
+ * runs `prelude` and then `toolCode` in a child.
  */
 async function startIgra(t, { arrange, payload = signedPayload, priceReply, timeouts = TIMEOUTS } = {}) {
   const { freshIgraUpdates } = require(path.join(DIST, "igra-prices.js"));
@@ -361,15 +531,42 @@ async function startIgra(t, { arrange, payload = signedPayload, priceReply, time
     now: () => Number(NOW) * 1000,
   };
   const read = () => freshIgraUpdates(chain.assets.map((asset) => asset.address), options);
-  return { chain, rpc, service, options, read };
+  const env = (overrides = {}) => igraEnv({ KASKAD_RPC_URL: rpc.url, KASKAD_SIGNED_PRICES_URL: service.url, ...overrides });
+  const runTools = (calls, { env: overrides, timeouts: limits = timeouts, endpoints, prelude = "" } = {}) =>
+    runChild(prelude + toolCode(calls, { timeouts: limits, endpoints }), env(overrides));
+  return { chain, rpc, service, options, read, env, runTools };
 }
 
+/** Child prelude that refuses every TCP connection to a host other than loopback and logs it to stderr. */
+const LOOPBACK_GUARD = `{
+  const net = require("node:net");
+  const connect = net.Socket.prototype.connect;
+  const loopback = new Set(["127.0.0.1", "::1", "localhost"]);
+  net.Socket.prototype.connect = function (...args) {
+    const first = Array.isArray(args[0]) ? args[0][0] : args[0];
+    const target = typeof first === "object" && first !== null ? first : { port: first, host: typeof args[1] === "string" ? args[1] : undefined };
+    // http agents pass path: null for TCP; only a non-empty path is an IPC socket.
+    if (!target.path && !loopback.has(target.host ?? "localhost")) {
+      const message = "loopback guard refused " + target.host + ":" + target.port;
+      process.stderr.write(message + "\\n");
+      process.nextTick(() => this.destroy(new Error(message)));
+      return this;
+    }
+    return connect.apply(this, args);
+  };
+}
+`;
+const REFUSED = /^loopback guard refused (.+)$/gm;
+
+/** `host:port` of every connection the loopback guard refused, from a child's stderr. */
+const refusedConnections = (stderr) => [...stderr.matchAll(REFUSED)].map((match) => match[1]);
+
 /**
- * Runs `code` in a fresh node with `env`; `report(value)` in it sends the result back.
- * Resolves to { code, stdout, stderr, report, elapsedMs }; the child is killed after `limitMs`.
+ * Runs `code` in a fresh node with `env` behind the loopback guard; `report(value)` in it sends the result back.
+ * Resolves to { code, stdout, stderr, report, refused, elapsedMs }; the child is killed after `limitMs`.
  */
 function runChild(code, env, limitMs = 15_000) {
-  const prelude = `const report = (value) => require("node:fs").writeSync(3, JSON.stringify(value, (_, v) => typeof v === "bigint" ? v.toString() : v));\nconst DIST = ${JSON.stringify(DIST)};\n`;
+  const prelude = `${LOOPBACK_GUARD}const report = (value) => require("node:fs").writeSync(3, JSON.stringify(value, (_, v) => typeof v === "bigint" ? v.toString() : v));\nconst DIST = ${JSON.stringify(DIST)};\n`;
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const child = spawn(process.execPath, ["-e", prelude + code], { env, stdio: ["ignore", "pipe", "pipe", "pipe"] });
@@ -386,6 +583,7 @@ function runChild(code, env, limitMs = 15_000) {
         stdout: out.stdout,
         stderr: out.stderr,
         report: out.report === "" ? null : JSON.parse(out.report),
+        refused: refusedConnections(out.stderr),
         elapsedMs: Date.now() - started,
       });
     });
@@ -393,7 +591,11 @@ function runChild(code, env, limitMs = 15_000) {
 }
 
 module.exports = {
+  DIST,
   FUTURE_OBSERVATION,
+  KASKAD_STRATEGY,
+  KSKD,
+  LOOPBACK_GUARD,
   NOW,
   POOL,
   POOL_ADDRESSES_PROVIDER,
@@ -401,6 +603,7 @@ module.exports = {
   SIGNED_ORACLE,
   SIGNER,
   STALE_OBSERVATION,
+  STRATEGY_ABI,
   TIMEOUTS,
   UI_ABI,
   UI_POOL_DATA_PROVIDER,
@@ -415,6 +618,8 @@ module.exports = {
   igraEnv,
   jsonReply,
   priceEntry,
+  refusedConnections,
+  reserveAsset,
   reserveRow,
   runChild,
   signedPayload,

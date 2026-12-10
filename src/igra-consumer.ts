@@ -217,8 +217,19 @@ export async function consumeSignedPrices(
   return { offered: applied.offered, prices: decoded.prices, errors: new Map([...applied.errors, ...decoded.errors]) };
 }
 
-async function readStoredBase(provider: IgraPin["provider"]): Promise<void> {
-  const pin = await pinIgraBlock(provider);
+export interface StoredBaseOptions extends IgraReadOptions {
+  /** Block to read at; the latest block when absent. */
+  readonly blockTag?: number;
+}
+
+async function storedBasePin(provider: IgraPin["provider"], blockTag: number | undefined): Promise<IgraPin> {
+  if (blockTag === undefined) return pinIgraBlock(provider);
+  await assertIgraChain(provider);
+  return { provider, blockTag };
+}
+
+async function readStoredBase(provider: IgraPin["provider"], blockTag: number | undefined): Promise<void> {
+  const pin = await storedBasePin(provider, blockTag);
   const [currency, unit] = await Promise.all([
     readAt(pin, CONTRACTS.priceOracle, PRICE_ORACLE, "BASE_CURRENCY"),
     readAt(pin, CONTRACTS.priceOracle, PRICE_ORACLE, "BASE_CURRENCY_UNIT"),
@@ -226,12 +237,12 @@ async function readStoredBase(provider: IgraPin["provider"]): Promise<void> {
   assertUsdBase(currency, unit);
 }
 
-/** Throws an IgraPriceError unless the configured price oracle reports a USD / 1e8 base at the latest block. */
-export async function verifyStoredUsdBase(options: IgraReadOptions = {}): Promise<void> {
-  const { endpoints = IGRA_ENDPOINTS, timeouts = IGRA_TIMEOUTS } = options;
+/** Throws an IgraPriceError unless the configured price oracle reports a USD / 1e8 base at `blockTag` or the latest block. */
+export async function verifyStoredUsdBase(options: StoredBaseOptions = {}): Promise<void> {
+  const { endpoints = IGRA_ENDPOINTS, timeouts = IGRA_TIMEOUTS, blockTag } = options;
   const provider = createIgraProvider(endpoints.rpcUrl, timeouts.rpcMs);
   try {
-    await withIgraDeadline(readStoredBase(provider), timeouts.callMs);
+    await withIgraDeadline(readStoredBase(provider, blockTag), timeouts.callMs);
   } catch (error) {
     throw toIgraError(error);
   } finally {

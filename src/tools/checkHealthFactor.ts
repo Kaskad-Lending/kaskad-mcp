@@ -1,4 +1,5 @@
 import { getPosition, HealthFactorSentinel, PositionResult } from "./getPosition.js";
+import type { FreshIgraOptions } from "../igra-prices.js";
 import { isAddress } from "ethers";
 import { CallFailure } from "../rpc.js";
 import { PriceSource } from "../robinhood-codec.js";
@@ -82,7 +83,8 @@ export function classifyHealthFactor(position: PositionResult, threshold: number
 /** Check whether a wallet's health factor is below `threshold`; for agent monitoring loops that act on `alert: true`. */
 export async function checkHealthFactor(
   input: string | HealthFactorRequest,
-  thresholdArg: number = 1.5
+  thresholdArg: number = 1.5,
+  options: FreshIgraOptions = {}
 ): Promise<HealthFactorResult | HealthFactorError | CallFailure> {
   const userAddress = typeof input === "string" ? input : (input.walletAddress ?? input.address ?? "");
   const threshold = typeof input === "string" ? thresholdArg : (input.threshold ?? thresholdArg);
@@ -94,7 +96,7 @@ export async function checkHealthFactor(
     return { error: "Threshold must be between 1.0 and 10.0", details: `Got: ${threshold}` };
   }
 
-  const position = await getPosition(userAddress);
+  const position = await getPosition(userAddress, options);
   if ("error" in position) return position;
   return classifyHealthFactor(position, threshold);
 }

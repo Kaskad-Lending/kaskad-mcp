@@ -1,59 +1,28 @@
-import { verifyStoredUsdBase } from "../igra-consumer.js";
+import { freshIgraAccountData } from "../igra-consumer.js";
+import type { FreshIgraAccount } from "../igra-consumer.js";
+import { createIgraProvider, toIgraError } from "../igra-provider.js";
+import type { FreshIgraOptions } from "../igra-prices.js";
 import { CONTRACTS, TOKEN_SYMBOLS, DEAD_POOL_ADDRESSES, TOKENS } from "../contracts.js";
-import { CHAIN_ID, RPC_URL } from "../config.js";
-import { getMarkets, readDecimals, readStoredPrice } from "./getMarkets.js";
+import { IGRA_ENDPOINTS, IGRA_TIMEOUTS } from "../config.js";
+import { PriceContext, SIGNED_PRICES_EXPECTED, getMarkets, readDecimals } from "./getMarkets.js";
 import { getUserRewards } from "./getTokenomics.js";
 import { CallFailure, safeCall } from "../rpc.js";
-import { ethers, isAddress } from "ethers";
+import { Interface, isAddress } from "ethers";
+import type { Result } from "ethers";
 import { PoolContract, ERC20Contract, UserAccountData } from "../typed-contracts.js";
 import { PriceSource } from "../robinhood-codec.js";
-
-import { freshIgraUpdates } from "../igra-prices.js";
-import { ReadGap, ReadStatus, readField, tokenUnits, usdValue } from "../read-state.js";
+import { GapField, ReadGap, ReadStatus, boundReason, readError, readField, tokenUnits, usdValue } from "../read-state.js";
 
 const WAD = 10n ** 18n;
 const BASE_DECIMALS = 8; // Aave oracle: base currency USD with 8 decimals
 const EPOCH_DAYS = 30;
 const MAX_SYMBOL_LENGTH = 32;
 
-const FRESH_WRAPPER_ABI = ["error ResultData(bytes data)", "function getUserAccountData((bytes32 assetId,uint256 price,uint256 timestamp,uint8 numSources,bytes32 sourcesHash,bytes signature)[] prices,address provider,address user)"];
-function freshRevertData(error: unknown): string | null {
-  const e = error as { data?: unknown; info?: { error?: { data?: unknown } } };
-  return typeof e?.data === "string" ? e.data : typeof e?.info?.error?.data === "string" ? e.info.error.data : null;
-}
-async function freshIgraAccountData(user: string, addresses: string[]): Promise<{ accountData: UserAccountData; prices: Map<string, bigint> }> {
-  const fresh = await freshIgraUpdates(addresses);
-  const updates = [...fresh.updates.values()];
-  if (updates.length !== addresses.length || fresh.consumerPrices.size !== addresses.length) throw new Error("Fresh signed Igra prices unavailable for one or more reserves");
-  const provider = new ethers.JsonRpcProvider(RPC_URL);
-  const iface = new ethers.Interface(FRESH_WRAPPER_ABI);
-  const call = iface.encodeFunctionData("getUserAccountData", [updates.map((u) => [u.assetId, u.price, u.timestamp, u.numSources, u.sourcesHash, u.signature]), CONTRACTS.poolAddressesProvider, user]);
-  let values: bigint[];
-  try {
-    await provider.call({ to: CONTRACTS.uiDataProviderWrapper, data: call });
-    throw new Error("Igra wrapper returned normally instead of ResultData");
-  } catch (error) {
-    const raw = freshRevertData(error);
-    if (!raw) throw error;
-    const parsed = iface.parseError(raw);
-    if (!parsed || parsed.name !== "ResultData") {
-      throw new Error("Igra wrapper price read failed: " + raw.slice(0, 10));
-    }
-    values = ethers.AbiCoder.defaultAbiCoder().decode(
-      ["uint256", "uint256", "uint256", "uint256", "uint256", "uint256"],
-      String(parsed.args[0]),
-    ) as unknown as bigint[];
-  } finally {
-    provider.destroy();
-  }
-  return {
-    accountData: {
-      totalCollateralBase: values[0], totalDebtBase: values[1], availableBorrowsBase: values[2],
-      currentLiquidationThreshold: values[3], ltv: values[4], healthFactor: values[5],
-    },
-    prices: fresh.consumerPrices,
-  };
-}
+const STRATEGY = new Interface([
+  "function userEpochState(address) view returns (uint256,uint256,uint256,uint64,uint64,uint64,bool,bool)",
+  "function supplierUptimeThresholdBps() view returns (uint16)",
+  "function borrowerUptimeThresholdBps() view returns (uint16)",
+]);
 
 /** Health factor of an account without debt; the pool reports uint256 max for it. */
 export enum HealthFactorSentinel {
@@ -67,6 +36,11 @@ export interface PositionEntry {
   borrowed: number | null;
   suppliedUSD: number | null;
   borrowedUSD: number | null;
+  priceSource: PriceSource;
+  /** Signing time of a fresh-signed price; null otherwise. */
+  priceTimestamp: string | null;
+  /** Wall-clock seconds since signing; null unless fresh-signed. */
+  priceAgeSeconds: number | null;
   gaps: ReadGap[];
 }
 
@@ -153,7 +127,7 @@ export function summarizeAccount(account: UserAccountData | null): AccountSummar
 export function aggregatePositionYield(positions: PositionEntry[], markets: MarketRates[], totalCollateralUSD: number): PositionYield {
   const rates = new Map(markets.map(market => [market.address.toLowerCase(), market]));
   const gaps: ReadGap[] = [];
-  const skip = (pos: PositionEntry, why: string) => gaps.push({ field: "positionAPY", reason: `${pos.asset} (${pos.address}): ${why}` });
+  const skip = (pos: PositionEntry, why: string) => gaps.push({ field: GapField.PositionAPY, reason: `${pos.asset} (${pos.address}): ${why}` });
   let supplyYieldUSD = 0;
   let borrowCostUSD = 0;
   let suppliedUSD = 0;
@@ -181,45 +155,82 @@ async function readSymbol(token: string): Promise<string> {
   return symbol;
 }
 
-/** One reserve of `user`; null when both balances are known zero. Prices come from `freshPrices` or the stored oracle. */
-async function readPosition(user: string, addr: string, freshPrices: Map<string, bigint> | null): Promise<PositionEntry | null> {
+/** One reserve of `user`; null when both balances are known zero. */
+async function readPosition(user: string, addr: string, prices: PriceContext): Promise<PositionEntry | null> {
   const gaps: ReadGap[] = [];
-  const decimals = await readField("decimals", gaps, () => readDecimals(addr));
-  const reserve = await readField("reserve", gaps, () => pool.getReserveData(addr));
-  const suppliedRaw = reserve === null ? null : await readField("supplied", gaps, () => new ERC20Contract(reserve.aTokenAddress).balanceOf(user));
-  const borrowedRaw = reserve === null ? null : await readField("borrowed", gaps, () => new ERC20Contract(reserve.variableDebtTokenAddress).balanceOf(user));
+  const decimals = await readField(GapField.Decimals, gaps, () => readDecimals(addr));
+  const reserve = await readField(GapField.Reserve, gaps, () => pool.getReserveData(addr));
+  const suppliedRaw = reserve === null ? null : await readField(GapField.Supplied, gaps, () => new ERC20Contract(reserve.aTokenAddress).balanceOf(user));
+  const borrowedRaw = reserve === null ? null : await readField(GapField.Borrowed, gaps, () => new ERC20Contract(reserve.variableDebtTokenAddress).balanceOf(user));
   if (suppliedRaw === 0n && borrowedRaw === 0n && !gaps.length) return null;
-  const price = freshPrices?.get(addr.toLowerCase()) ?? await readField("priceUSD", gaps, async () => {
-    await verifyStoredUsdBase();
-    return readStoredPrice(addr);
-  });
-  const asset = TOKEN_SYMBOLS[addr.toLowerCase()] ?? await readField("symbol", gaps, () => readSymbol(addr)) ?? addr;
+  const price = await prices.price(addr, gaps);
+  const asset = TOKEN_SYMBOLS[addr.toLowerCase()] ?? await readField(GapField.Symbol, gaps, () => readSymbol(addr)) ?? addr;
   const supplied = tokenUnits(suppliedRaw, decimals);
   const borrowed = tokenUnits(borrowedRaw, decimals);
-  const priceUSD = price === null ? null : Number(price) / 1e8;
-  return { asset, address: addr, supplied, borrowed, suppliedUSD: usdValue(supplied, priceUSD), borrowedUSD: usdValue(borrowed, priceUSD), gaps };
+  return {
+    asset, address: addr, supplied, borrowed,
+    suppliedUSD: usdValue(supplied, price.priceUSD), borrowedUSD: usdValue(borrowed, price.priceUSD),
+    priceSource: price.priceSource, priceTimestamp: price.priceTimestamp, priceAgeSeconds: price.priceAgeSeconds,
+    gaps,
+  };
 }
 
-async function readPositionYield(positions: PositionEntry[], collateralUSD: number | null, gaps: ReadGap[]): Promise<{ avgSupplyAPY: number | null; netPositionAPY: number | null }> {
+/** Account data valued with the signed price of every position; otherwise one `<symbol>: <error>` per failed asset. */
+async function readSignedAccount(user: string, positions: readonly PositionEntry[], prices: PriceContext, options: FreshIgraOptions): Promise<UserAccountData | string[]> {
+  const unsigned = positions.filter(pos => pos.priceSource !== PriceSource.FreshSigned);
+  if (unsigned.length) return unsigned.map(pos => `${pos.asset}: ${prices.signedError(pos.address)}`);
+  let account: FreshIgraAccount;
+  try {
+    account = await freshIgraAccountData(prices.fresh, user, options);
+  } catch (error) {
+    const { reason } = readError(error);
+    return positions.length ? positions.map(pos => `${pos.asset}: ${reason}`) : [reason];
+  }
+  const rejected = positions.flatMap(pos => {
+    const error = account.errors.get(pos.address.toLowerCase());
+    return error === undefined ? [] : [`${pos.asset}: ${error}`];
+  });
+  return rejected.length ? rejected : account.accountData;
+}
+
+/** Signed account read on Igra Mainnet; the stored one, after a `signedAccountData` gap, when it fails or elsewhere. */
+async function readAccount(
+  user: string, positions: readonly PositionEntry[], prices: PriceContext, options: FreshIgraOptions, gaps: ReadGap[]
+): Promise<{ data: UserAccountData | null; source: PriceSource }> {
+  if (SIGNED_PRICES_EXPECTED) {
+    const signed = await readSignedAccount(user, positions, prices, options);
+    if (!Array.isArray(signed)) return { data: signed, source: PriceSource.FreshSigned };
+    gaps.push({ field: GapField.SignedAccountData, reason: boundReason(signed.join("; ")) });
+  }
+  const data = await readField(GapField.AccountData, gaps, async () => {
+    await prices.checkStoredBase();
+    return pool.getUserAccountData(user);
+  });
+  return { data, source: data === null ? PriceSource.Unavailable : PriceSource.Stored };
+}
+
+async function readPositionYield(
+  positions: PositionEntry[], collateralUSD: number | null, markets: () => ReturnType<typeof getMarkets>, gaps: ReadGap[]
+): Promise<{ avgSupplyAPY: number | null; netPositionAPY: number | null }> {
   const unavailable = { avgSupplyAPY: null, netPositionAPY: null };
   if (collateralUSD === null) {
-    gaps.push({ field: "positionAPY", reason: "Account valuation unavailable" });
+    gaps.push({ field: GapField.PositionAPY, reason: "Account valuation unavailable" });
     return unavailable;
   }
-  const markets = await readField("positionAPY", gaps, getMarkets);
-  if (markets === null) return unavailable;
-  if ("error" in markets) {
-    gaps.push({ field: "positionAPY", reason: `Markets unavailable: ${markets.error} (${markets.detail})` });
+  const result = await readField(GapField.PositionAPY, gaps, markets);
+  if (result === null) return unavailable;
+  if ("error" in result) {
+    gaps.push({ field: GapField.PositionAPY, reason: `Markets unavailable: ${result.error} (${result.detail})` });
     return unavailable;
   }
-  const result = aggregatePositionYield(positions, markets.markets, collateralUSD);
-  gaps.push(...result.gaps);
-  return { avgSupplyAPY: result.avgSupplyAPY, netPositionAPY: result.netPositionAPY };
+  const yieldResult = aggregatePositionYield(positions, result.markets, collateralUSD);
+  gaps.push(...yieldResult.gaps);
+  return { avgSupplyAPY: yieldResult.avgSupplyAPY, netPositionAPY: yieldResult.netPositionAPY };
 }
 
 /** Accrued KSKD, its stored-oracle price and the net APY including emissions. A missing price is a gap only when rewards are not known zero. */
-async function readEmissions(user: string, netPositionAPY: number | null, collateralUSD: number | null, gaps: ReadGap[]) {
-  const accrued = await readField("emissionAPY", gaps, async () => {
+async function readEmissions(user: string, prices: PriceContext, netPositionAPY: number | null, collateralUSD: number | null, gaps: ReadGap[]) {
+  const accrued = await readField(GapField.EmissionAPY, gaps, async () => {
     const rewards = await getUserRewards({ address: user });
     if ("error" in rewards) throw new Error(`Rewards unavailable: ${rewards.error}${"detail" in rewards ? ` (${rewards.detail})` : ""}`);
     const value = rewards.accruedKSKD;
@@ -227,17 +238,14 @@ async function readEmissions(user: string, netPositionAPY: number | null, collat
     return value;
   });
   const priceGaps: ReadGap[] = [];
-  const kskdPriceRaw = await readField("emissionAPY", priceGaps, async () => {
-    await verifyStoredUsdBase();
-    return readStoredPrice(TOKENS.KSKD);
-  });
+  const kskdPriceRaw = await readField(GapField.EmissionAPY, priceGaps, () => prices.stored(TOKENS.KSKD));
   if (accrued !== 0) gaps.push(...priceGaps.map(gap => ({ ...gap, reason: "KSKD price: " + gap.reason })));
   const kskdPriceUSD = kskdPriceRaw === null ? null : Number(kskdPriceRaw) / 1e8;
 
   let netPositionAPYWithEmissions: number | null = null;
   if (netPositionAPY !== null && accrued === 0) netPositionAPYWithEmissions = netPositionAPY;
   if (netPositionAPY !== null && accrued !== null && accrued > 0 && kskdPriceUSD !== null && collateralUSD !== null) {
-    if (collateralUSD <= 0) gaps.push({ field: "emissionAPY", reason: "Emission APY denominator is zero" });
+    if (collateralUSD <= 0) gaps.push({ field: GapField.EmissionAPY, reason: "Emission APY denominator is zero" });
     else {
       const annualizedEmissionUSD = accrued * kskdPriceUSD * (365 / EPOCH_DAYS);
       netPositionAPYWithEmissions = Math.round((netPositionAPY + annualizedEmissionUSD / collateralUSD * 100) * 100) / 100;
@@ -246,58 +254,67 @@ async function readEmissions(user: string, netPositionAPY: number | null, collat
   return { pendingKSKDRewards: accrued, kskdPriceUSD, netPositionAPYWithEmissions };
 }
 
-/** Supplier/borrower KSKD emission eligibility from KaskadStrategy. */
-async function readEligibility(user: string, gaps: ReadGap[]): Promise<Eligibility> {
-  const eligibilityProvider = new ethers.JsonRpcProvider(RPC_URL);
+const NO_ELIGIBILITY: Eligibility = {
+  isSupplierEligible: null,
+  isBorrowerEligible: null,
+  supplierEligibleSince: null,
+  borrowerEligibleSince: null,
+  supplierUptimeThresholdPct: "n/a",
+  borrowerUptimeThresholdPct: "n/a",
+  currentEpoch: null,
+  note: "Eligibility unavailable",
+};
+
+function describeEligibility(state: Result, supplierThresholdBps: unknown, borrowerThresholdBps: unknown): Eligibility {
+  const currentEpoch = Number(state[0]);
+  const supplierSince = Number(state[3]);
+  const borrowerSince = Number(state[4]);
+  const isSupplierEligible = Boolean(state[6]);
+  const isBorrowerEligible = Boolean(state[7]);
+  return {
+    isSupplierEligible,
+    isBorrowerEligible,
+    supplierEligibleSince: supplierSince > 0 ? new Date(supplierSince * 1000).toISOString() : null,
+    borrowerEligibleSince: borrowerSince > 0 ? new Date(borrowerSince * 1000).toISOString() : null,
+    supplierUptimeThresholdPct: `${(Number(supplierThresholdBps) / 100).toFixed(1)}%`,
+    borrowerUptimeThresholdPct: `${(Number(borrowerThresholdBps) / 100).toFixed(1)}%`,
+    currentEpoch,
+    note: `Epoch ${currentEpoch}: supplier ${isSupplierEligible ? "✓ eligible" : "✗ not eligible"} | borrower ${isBorrowerEligible ? "✓ eligible" : "✗ not eligible"}. Eligibility gates KSKD emission rewards each epoch.`,
+  };
+}
+
+/** Supplier/borrower KSKD emission eligibility from KaskadStrategy, at the signed read's block when there is one. */
+async function readEligibility(user: string, prices: PriceContext, options: FreshIgraOptions, gaps: ReadGap[]): Promise<Eligibility> {
+  const { endpoints = IGRA_ENDPOINTS, timeouts = IGRA_TIMEOUTS } = options;
+  const provider = createIgraProvider(endpoints.rpcUrl, timeouts.rpcMs);
+  const blockTag = prices.fresh.blockNumber ?? "latest";
+  const read = async (name: string, args: readonly unknown[] = []): Promise<Result> => {
+    const data = await provider.call({ to: CONTRACTS.kaskadStrategy, data: STRATEGY.encodeFunctionData(name, args), blockTag });
+    return STRATEGY.decodeFunctionResult(name, data);
+  };
   try {
-    const eligibility = await readField("eligibility", gaps, async (): Promise<Eligibility> => {
-      const strategy = new ethers.Contract(
-        CONTRACTS.kaskadStrategy,
-        [
-          "function isEligibleSupplier(address,uint256) view returns (bool)",
-          "function isEligibleBorrower(address,uint256) view returns (bool)",
-          "function userEpochState(address) view returns (uint256,uint256,uint256,uint64,uint64,uint64,bool,bool)",
-          "function supplierUptimeThresholdBps() view returns (uint16)",
-          "function borrowerUptimeThresholdBps() view returns (uint16)",
-        ],
-        eligibilityProvider
-      );
-      const state = await strategy.userEpochState(user);
-      const currentEpoch = Number(state[0]);
-      const supplierSince = Number(state[3]);
-      const borrowerSince = Number(state[4]);
-      const isSupplierEligible = Boolean(state[6]);
-      const isBorrowerEligible = Boolean(state[7]);
-      const supThresh = await strategy.supplierUptimeThresholdBps();
-      const borThresh = await strategy.borrowerUptimeThresholdBps();
-      return {
-        isSupplierEligible,
-        isBorrowerEligible,
-        supplierEligibleSince: supplierSince > 0 ? new Date(supplierSince * 1000).toISOString() : null,
-        borrowerEligibleSince: borrowerSince > 0 ? new Date(borrowerSince * 1000).toISOString() : null,
-        supplierUptimeThresholdPct: `${(Number(supThresh) / 100).toFixed(1)}%`,
-        borrowerUptimeThresholdPct: `${(Number(borThresh) / 100).toFixed(1)}%`,
-        currentEpoch,
-        note: `Epoch ${currentEpoch}: supplier ${isSupplierEligible ? "✓ eligible" : "✗ not eligible"} | borrower ${isBorrowerEligible ? "✓ eligible" : "✗ not eligible"}. Eligibility gates KSKD emission rewards each epoch.`,
-      };
+    const eligibility = await readField(GapField.Eligibility, gaps, async () => {
+      try {
+        const [state, supplier, borrower] = await Promise.all([
+          read("userEpochState", [user]),
+          read("supplierUptimeThresholdBps"),
+          read("borrowerUptimeThresholdBps"),
+        ]);
+        return describeEligibility(state, supplier[0], borrower[0]);
+      } catch (error) {
+        throw toIgraError(error);
+      }
     });
-    return eligibility ?? {
-      isSupplierEligible: null,
-      isBorrowerEligible: null,
-      supplierEligibleSince: null,
-      borrowerEligibleSince: null,
-      supplierUptimeThresholdPct: "n/a",
-      borrowerUptimeThresholdPct: "n/a",
-      currentEpoch: null,
-      note: "Eligibility unavailable",
-    };
+    return eligibility ?? NO_ELIGIBILITY;
   } finally {
-    eligibilityProvider.destroy();
+    provider.destroy();
   }
 }
 
+/** Position of `userAddress`; every price-dependent value of one call comes from one signed price read. */
 export async function getPosition(
-  userAddress: string
+  userAddress: string,
+  options: FreshIgraOptions = {}
 ): Promise<PositionResult | PositionInputError | CallFailure> {
   if (!isAddress(userAddress)) {
     return { error: "Invalid Ethereum address", details: userAddress };
@@ -305,33 +322,32 @@ export async function getPosition(
 
   return safeCall(async (): Promise<PositionResult> => {
     const addresses = await pool.getReservesList();
-    const gaps: ReadGap[] = [];
     const activeAddresses = addresses.filter(a => !DEAD_POOL_ADDRESSES.has(a.toLowerCase()));
-    const fresh = CHAIN_ID === 38833
-      ? await readField("signedAccountData", gaps, () => freshIgraAccountData(userAddress, activeAddresses)) : null;
-    const accountData = fresh?.accountData ?? await readField("accountData", gaps, async () => { await verifyStoredUsdBase(); return pool.getUserAccountData(userAddress); });
+    const prices = await PriceContext.read(activeAddresses, options);
     const positions: PositionEntry[] = [];
     for (const addr of activeAddresses) {
-      const position = await readPosition(userAddress, addr, fresh?.prices ?? null);
+      const position = await readPosition(userAddress, addr, prices);
       if (position) positions.push(position);
     }
 
-    const stakedKSKD = await readField("stakedKSKD", gaps, async () => {
+    const gaps: ReadGap[] = [];
+    const account = await readAccount(userAddress, positions, prices, options, gaps);
+    const stakedKSKD = await readField(GapField.StakedKSKD, gaps, async () => {
       const shares = await new ERC20Contract(CONTRACTS.stKSKDVault).balanceOf(userAddress);
       return Math.round(Number((shares * 1_000_000n) / WAD)) / 1_000_000;
     });
 
-    const collateralUSD = accountData === null ? null : baseToUSD(accountData.totalCollateralBase);
-    const { avgSupplyAPY, netPositionAPY } = await readPositionYield(positions, collateralUSD, gaps);
-    const emissions = await readEmissions(userAddress, netPositionAPY, collateralUSD, gaps);
-    const eligibility = await readEligibility(userAddress, gaps);
+    const collateralUSD = account.data === null ? null : baseToUSD(account.data.totalCollateralBase);
+    const { avgSupplyAPY, netPositionAPY } = await readPositionYield(positions, collateralUSD, () => getMarkets({ ...options, prices }), gaps);
+    const emissions = await readEmissions(userAddress, prices, netPositionAPY, collateralUSD, gaps);
+    const eligibility = await readEligibility(userAddress, prices, options, gaps);
 
     return {
       status: gaps.length || positions.some(p => p.gaps.length) ? ReadStatus.Partial : ReadStatus.Available,
       gaps,
-      accountPriceSource: fresh ? PriceSource.FreshSigned : accountData ? PriceSource.Stored : PriceSource.Unavailable,
+      accountPriceSource: account.source,
       address: userAddress,
-      ...summarizeAccount(accountData),
+      ...summarizeAccount(account.data),
       avgSupplyAPY,
       netPositionAPY,
       netPositionAPYWithEmissions: emissions.netPositionAPYWithEmissions,
