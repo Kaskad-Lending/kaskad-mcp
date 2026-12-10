@@ -24,7 +24,7 @@ const STRATEGY = new Interface([
   "function borrowerUptimeThresholdBps() view returns (uint16)",
 ]);
 
-/** Health factor of an account without debt; the pool reports uint256 max for it. */
+/** Health factor above 1e12; the pool reports uint256 max for an account without debt. */
 export enum HealthFactorSentinel {
   Infinite = "∞",
 }
@@ -91,7 +91,7 @@ interface PositionInputError { error: string; details: string }
 /** Market rates `aggregatePositionYield` needs; a subset of `MarketData`. */
 interface MarketRates { address: string; supplyAPY: number | null; borrowAPY: number | null }
 
-interface PositionYield { avgSupplyAPY: number; netPositionAPY: number; gaps: ReadGap[] }
+interface PositionYield { avgSupplyAPY: number | null; netPositionAPY: number | null; gaps: ReadGap[] }
 
 /** Convert base-8 Aave value → human USD */
 export function baseToUSD(val: bigint): number {
@@ -122,7 +122,7 @@ export function summarizeAccount(account: UserAccountData | null): AccountSummar
 
 /**
  * Supply-weighted APY and net APY over `totalCollateralUSD`, both in percent.
- * A position without market rates or USD values is left out and named in a `positionAPY` gap.
+ * A position without market rates or USD values is left out and named in a `positionAPY` gap; both APYs are null when every position is left out.
  */
 export function aggregatePositionYield(positions: PositionEntry[], markets: MarketRates[], totalCollateralUSD: number): PositionYield {
   const rates = new Map(markets.map(market => [market.address.toLowerCase(), market]));
@@ -131,6 +131,7 @@ export function aggregatePositionYield(positions: PositionEntry[], markets: Mark
   let supplyYieldUSD = 0;
   let borrowCostUSD = 0;
   let suppliedUSD = 0;
+  let valued = 0;
   for (const pos of positions) {
     const market = rates.get(pos.address.toLowerCase());
     if (!market) { skip(pos, "no market data"); continue; }
@@ -139,7 +140,9 @@ export function aggregatePositionYield(positions: PositionEntry[], markets: Mark
     supplyYieldUSD += pos.suppliedUSD * (market.supplyAPY / 100);
     borrowCostUSD += pos.borrowedUSD * (market.borrowAPY / 100);
     suppliedUSD += pos.suppliedUSD;
+    valued += 1;
   }
+  if (positions.length && !valued) return { avgSupplyAPY: null, netPositionAPY: null, gaps };
   return {
     avgSupplyAPY: suppliedUSD > 0 ? Math.round((supplyYieldUSD / suppliedUSD) * 10000) / 100 : 0,
     netPositionAPY: totalCollateralUSD > 0 ? Math.round(((supplyYieldUSD - borrowCostUSD) / totalCollateralUSD) * 10000) / 100 : 0,
@@ -220,7 +223,7 @@ async function readPositionYield(
   const result = await readField(GapField.PositionAPY, gaps, markets);
   if (result === null) return unavailable;
   if ("error" in result) {
-    gaps.push({ field: GapField.PositionAPY, reason: `Markets unavailable: ${result.error} (${result.detail})` });
+    gaps.push({ field: GapField.PositionAPY, reason: boundReason(`Markets unavailable: ${result.error} (${result.detail})`) });
     return unavailable;
   }
   const yieldResult = aggregatePositionYield(positions, result.markets, collateralUSD);
@@ -239,7 +242,7 @@ async function readEmissions(user: string, prices: PriceContext, netPositionAPY:
   });
   const priceGaps: ReadGap[] = [];
   const kskdPriceRaw = await readField(GapField.EmissionAPY, priceGaps, () => prices.stored(TOKENS.KSKD));
-  if (accrued !== 0) gaps.push(...priceGaps.map(gap => ({ ...gap, reason: "KSKD price: " + gap.reason })));
+  if (accrued !== 0) gaps.push(...priceGaps.map(gap => ({ ...gap, reason: boundReason("KSKD price: " + gap.reason) })));
   const kskdPriceUSD = kskdPriceRaw === null ? null : Number(kskdPriceRaw) / 1e8;
 
   let netPositionAPYWithEmissions: number | null = null;

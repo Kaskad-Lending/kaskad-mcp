@@ -2,6 +2,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { id } = require("ethers");
 const stub = require("./helpers/igra-stub.js");
+const { MAX_REASON_LENGTH } = require("../dist/read-state.js");
 
 const [USDC, USDT, WETH, CBBTC, IKAS] = [1, 2, 3, 4, 5].map((index) => stub.fakeAddress(`d${index}`));
 const SIGNED_AT = new Date(Number(stub.NOW - 30n) * 1000).toISOString();
@@ -284,16 +285,18 @@ describe("igra tools: unavailable values", () => {
     ["a revert with known error data", stub.STALE_OBSERVATION, "contract call reverted: StaleObservation"],
     ["a revert with unknown error data", stub.UNKNOWN_ERROR, `contract call reverted: custom error ${stub.UNKNOWN_ERROR}`],
     ["a revert without data", "0x", "contract call reverted: revert without data"],
-    ["a dropped connection", null, "fetch failed"],
+    ["a dropped connection", "droppedSelectors", "RPC unreachable"],
+    ["an HTTP error status", "httpErrorSelectors", "RPC request failed: HTTP 503"],
   ];
-  for (const [name, data, reason] of storedFailures) {
+  for (const [name, failure, reason] of storedFailures) {
     it(`reports ${name} of the stored price and account reads as "${reason}" in market, oracle and accountData reasons`, async (t) => {
+      const data = failure.startsWith("0x") ? failure : null;
       const igra = await stub.startIgra(t, {
         payload: payloadWithout(0),
         arrange: (chain) => {
           if (data === null) {
-            chain.droppedSelectors.add(GET_ASSET_PRICE);
-            chain.droppedSelectors.add(GET_USER_ACCOUNT_DATA);
+            chain[failure].add(GET_ASSET_PRICE);
+            chain[failure].add(GET_USER_ACCOUNT_DATA);
           } else {
             chain.storedPriceReverts.set(USDC.toLowerCase(), data);
             chain.storedAccountRevert = data;
@@ -309,6 +312,23 @@ describe("igra tools: unavailable values", () => {
       assert.deepEqual(health.details, result.gaps);
     });
   }
+
+  it("reports an HTTP 503 reply to the signed account and eligibility calls as \"RPC request failed: HTTP 503\" without its body", async (t) => {
+    const failed = "RPC request failed: HTTP 503";
+    const igra = await stub.startIgra(t, {
+      arrange: (chain) => {
+        chain.httpErrorSelectors.add(stub.WRAPPER_ABI.getFunction("getUserAccountData").selector);
+        chain.httpErrorSelectors.add(stub.STRATEGY_ABI.getFunction("userEpochState").selector);
+      },
+    });
+    const [result] = await answers(igra, [["getPosition", stub.USER]]);
+
+    assert.equal(result.accountPriceSource, "stored");
+    assert.deepEqual(result.gaps, [
+      { field: "signedAccountData", reason: `USDC: ${failed}; WETH: ${failed}` },
+      { field: "eligibility", reason: failed },
+    ]);
+  });
 
   it("keeps get_position fresh-signed without gaps when only a reserve the user does not hold lacks a signed price", async (t) => {
     const igra = await stub.startIgra(t, { payload: payloadWithout(4) });
@@ -341,6 +361,39 @@ describe("igra tools: unavailable values", () => {
     assert.deepEqual(result.gaps, [{ field: "positionAPY", reason: `XTKN (${extra.address}): no market data` }]);
     assert.deepEqual(pick(holding(result, extra.address), ["asset", "supplied", "suppliedUSD", "priceSource"]), {
       asset: "XTKN", supplied: 10, suppliedUSD: 70, priceSource: "fresh-signed",
+    });
+  });
+
+  it("reports the position APYs null with a positionAPY gap per held reserve when none of them has a USD value", async (t) => {
+    const igra = await stub.startIgra(t, {
+      priceReply: stub.statusReply(503, "down"),
+      arrange: (chain) => {
+        chain.storedPriceReverts.set(USDC.toLowerCase(), "0x");
+        chain.storedPriceReverts.set(WETH.toLowerCase(), "0x");
+      },
+    });
+    const [result] = await answers(igra, [["getPosition", stub.USER]]);
+
+    assert.deepEqual(pick(result, ["accountPriceSource", "totalCollateralUSD", "avgSupplyAPY", "netPositionAPY", "netPositionAPYWithEmissions"]), {
+      accountPriceSource: "stored", totalCollateralUSD: 90, avgSupplyAPY: null, netPositionAPY: null, netPositionAPYWithEmissions: null,
+    });
+    assert.deepEqual(result.gaps.filter((gap) => gap.field === "positionAPY"), [
+      { field: "positionAPY", reason: `USDC (${USDC}): USD value unavailable` },
+      { field: "positionAPY", reason: `WETH (${WETH}): USD value unavailable` },
+    ]);
+  });
+
+  it("reports the position APYs 0 without a positionAPY gap for a wallet without positions", async (t) => {
+    const igra = await stub.startIgra(t, {
+      arrange: (chain) => {
+        chain.assets[0].supplied = 0n;
+        chain.assets[2].borrowed = 0n;
+      },
+    });
+    const [result] = await answers(igra, [["getPosition", stub.USER]]);
+
+    assert.deepEqual(pick(result, ["status", "gaps", "positions", "avgSupplyAPY", "netPositionAPY", "netPositionAPYWithEmissions"]), {
+      status: "available", gaps: [], positions: [], avgSupplyAPY: 0, netPositionAPY: 0, netPositionAPYWithEmissions: 0,
     });
   });
 
@@ -383,6 +436,19 @@ describe("igra tools: KSKD price", () => {
   });
 });
 
+describe("igra tools: checkHealthFactor threshold", () => {
+  it("refuses the threshold \"abc\" and NaN, positional or in the request object, with the threshold error", async () => {
+    const child = await stub.runChild(`
+      const { checkHealthFactor } = require(require("node:path").join(DIST, "tools", "checkHealthFactor.js"));
+      const user = ${JSON.stringify(stub.USER)};
+      Promise.all([checkHealthFactor(user, "abc"), checkHealthFactor(user, NaN), checkHealthFactor({ address: user, threshold: NaN })]).then(report);
+    `, stub.igraEnv());
+    assert.equal(child.code, 0, child.stderr);
+    assert.deepEqual(child.refused, []);
+    assert.deepEqual(child.report, ["abc", "NaN", "NaN"].map((got) => ({ error: "Threshold must be between 1.0 and 10.0", details: `Got: ${got}` })));
+  });
+});
+
 describe("igra tools: configuration", () => {
   it("reports an unconfigured wrapper on chain 38833 in a signedAccountData gap bounded to 300 characters", async (t) => {
     const extras = [7, 8, 9].map((index) => stub.reserveAsset(index, `${"X".repeat(31)}${index}`, 18));
@@ -406,6 +472,65 @@ describe("igra tools: configuration", () => {
     for (const entry of [...markets.markets, ...result.positions]) {
       assert.deepEqual(pick(entry, ["priceSource", "gaps"]), { priceSource: "stored", gaps: [gap] });
     }
+  });
+});
+
+describe("igra tools: composed reasons", () => {
+  const LONG_MESSAGE = "y".repeat(400);
+  const GET_RESERVES_LIST = id("getReservesList()").slice(0, 10);
+  /** Chain knob answering each eth_call whose calldata `matches` with a JSON-RPC error of LONG_MESSAGE. */
+  const longErrorFor = (matches) => (request) =>
+    request.method === "eth_call" && matches(String(request.params[0].data).toLowerCase()) ? LONG_MESSAGE : null;
+  const assertBounded = (reason, prefix) => {
+    assert.equal(reason.length, MAX_REASON_LENGTH, reason);
+    assert.ok(reason.startsWith(prefix), reason);
+    assert.ok(reason.endsWith("…"), reason);
+  };
+
+  it("bounds the positionAPY reason of a markets read failing with a 400-character RPC error to 300 characters", async (t) => {
+    let lists = 0;
+    const igra = await stub.startIgra(t, {
+      arrange: (chain) => {
+        // The first reserve list read is get_position's own; the second is the markets read.
+        chain.rpcErrorMessage = longErrorFor((data) => data.startsWith(GET_RESERVES_LIST) && ++lists === 2);
+      },
+    });
+    const [result] = await answers(igra, [["getPosition", stub.USER]]);
+
+    assert.deepEqual(result.gaps.map((gap) => gap.field), ["positionAPY"]);
+    assertBounded(result.gaps[0].reason, "Markets unavailable: Market enumeration failed before pricing (RPC error: yyy");
+    assert.deepEqual(pick(result, ["avgSupplyAPY", "netPositionAPY"]), { avgSupplyAPY: null, netPositionAPY: null });
+  });
+
+  it("bounds the emissionAPY reason of a KSKD price read failing with a 400-character RPC error to 300 characters", async (t) => {
+    const kskd = stub.KSKD.slice(2).toLowerCase();
+    const igra = await stub.startIgra(t, {
+      arrange: (chain) => {
+        chain.accruedKSKD = 5n * 10n ** 18n;
+        chain.rpcErrorMessage = longErrorFor((data) => data.startsWith(GET_ASSET_PRICE) && data.endsWith(kskd));
+      },
+    });
+    const [result] = await answers(igra, [["getPosition", stub.USER]]);
+
+    assert.deepEqual(result.gaps.map((gap) => gap.field), ["emissionAPY"]);
+    assertBounded(result.gaps[0].reason, "KSKD price: RPC error: yyy");
+  });
+
+  it("bounds oracle.reason and the prefixed check_health_factor reasons when every stored price fails with a 400-character RPC error", async (t) => {
+    const igra = await stub.startIgra(t, {
+      priceReply: stub.statusReply(503, "down"),
+      arrange: (chain) => {
+        chain.rpcErrorMessage = longErrorFor((data) => data.startsWith(GET_ASSET_PRICE));
+      },
+    });
+    const [markets, result, health] = await answers(igra, ALL_TOOLS);
+
+    assert.equal(markets.oracle.status, "unavailable");
+    assertBounded(markets.oracle.reason, `USDC (${USDC}): RPC error: yyy`);
+    const prefixed = health.gaps.filter((gap) => gap.field === "priceUSD");
+    assert.deepEqual(prefixed.map((gap) => gap.reason.slice(0, 4)), ["USDC", "WETH"]);
+    for (const gap of prefixed) assertBounded(gap.reason, `${gap.reason.slice(0, 4)} (`);
+    for (const reason of reasonsOf(markets, result, health)) assert.ok(reason.length <= MAX_REASON_LENGTH, reason);
   });
 });
 

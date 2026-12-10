@@ -40,9 +40,26 @@ describe("aggregatePositionYield", () => {
     assert.equal(result.avgSupplyAPY, 3);
   });
 
-  it("skips a position whose USD value is unknown and names it", () => {
+  it("returns null APYs and names the position when the only position has no USD value", () => {
     const result = aggregatePositionYield([entry("WETH", WETH, null, 0)], [rates(WETH, 3, 5)], 3000);
-    assert.deepEqual(result, { avgSupplyAPY: 0, netPositionAPY: 0, gaps: [{ field: "positionAPY", reason: `WETH (${WETH}): USD value unavailable` }] });
+    assert.deepEqual(result, { avgSupplyAPY: null, netPositionAPY: null, gaps: [{ field: "positionAPY", reason: `WETH (${WETH}): USD value unavailable` }] });
+  });
+
+  it("returns null APYs and names every position when none of them is valued", () => {
+    const result = aggregatePositionYield(
+      [entry("UNLISTED", UNLISTED, 1000, 0), entry("USDC", USDC, 1000, 0), entry("WETH", WETH, null, 0)],
+      [rates(WETH, 3, 5), rates(USDC, null, null)],
+      3000,
+    );
+    assert.deepEqual(result, {
+      avgSupplyAPY: null,
+      netPositionAPY: null,
+      gaps: [
+        { field: "positionAPY", reason: `UNLISTED (${UNLISTED}): no market data` },
+        { field: "positionAPY", reason: `USDC (${USDC}): market APY unavailable` },
+        { field: "positionAPY", reason: `WETH (${WETH}): USD value unavailable` },
+      ],
+    });
   });
 
   it("returns zero APYs for no positions and no collateral", () => {

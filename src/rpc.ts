@@ -1,11 +1,13 @@
 import { readError } from "./read-state.js";
 import { AbiCoder, Interface, InterfaceAbi } from "ethers";
+import { IGRA_TIMEOUTS } from "./config.js";
 import { RPC_URL } from "./contracts.js";
+import { RpcFailure, httpStatusFailure } from "./igra-provider.js";
 import { revertDataOf, revertName } from "./robinhood-codec.js";
 
 let _reqId = 1;
 
-/** Raw JSON-RPC call */
+/** Raw JSON-RPC call; a transport failure reads as its `RpcFailure` text, a non-2xx reply as `httpStatusFailure`. */
 export async function rpcCall(method: string, params: unknown[]): Promise<unknown> {
   const body = JSON.stringify({
     jsonrpc: "2.0",
@@ -18,16 +20,27 @@ export async function rpcCall(method: string, params: unknown[]): Promise<unknow
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
-    signal: AbortSignal.timeout(10_000),
-  });
+    signal: AbortSignal.timeout(IGRA_TIMEOUTS.rpcMs),
+  }).catch((error: unknown) => { throw transportError(error); });
 
   if (!res.ok) {
-    throw new Error(`RPC HTTP ${res.status}: ${await res.text()}`);
+    await res.body?.cancel();
+    throw new Error(httpStatusFailure(res.status));
   }
 
-  const json = (await res.json()) as { result?: unknown; error?: { message: string; data?: string; code?: number } };
+  const json = (await res.json().catch((error: unknown) => { throw transportError(error); })) as {
+    result?: unknown; error?: { message: string; data?: string; code?: number };
+  };
   if (json.error) throw rpcError(json.error);
   return json.result;
+}
+
+/** A timeout, a body that is not JSON, or otherwise an unreachable endpoint; the raw error stays in `cause`. */
+function transportError(error: unknown): Error {
+  const name = error instanceof Error ? error.name : "";
+  if (name === "TimeoutError") return new Error(RpcFailure.Timeout, { cause: error });
+  if (name === "SyntaxError") return new Error(RpcFailure.Failed, { cause: error });
+  return new Error(RpcFailure.Unreachable, { cause: error });
 }
 
 /** Error for a JSON-RPC error reply; a revert reads "contract call reverted: <error name or selector>". */

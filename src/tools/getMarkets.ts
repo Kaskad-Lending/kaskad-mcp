@@ -6,7 +6,7 @@ import { PoolContract, OracleContract, ERC20Contract } from "../typed-contracts.
 import { freshIgraUpdates } from "../igra-prices.js";
 import type { FreshIgraOptions, FreshIgraUpdates } from "../igra-prices.js";
 import { OracleStatus, PriceSource } from "../robinhood-codec.js";
-import { GapField, ReadGap, ReadStatus, readField, readError, tokenUnits, usdValue } from "../read-state.js";
+import { GapField, ReadGap, ReadStatus, boundReason, readField, readError, tokenUnits, usdValue } from "../read-state.js";
 
 const RAY_PERCENT = 10n ** 25n;
 const USD_DECIMALS = 1e8;
@@ -185,7 +185,7 @@ export async function getMarkets(options: MarketsOptions = {}): Promise<MarketsR
     protocol: "Kaskad Protocol", network: NETWORK_LABEL, chainId: CHAIN_ID, isTestnet: IS_TESTNET, blockNumber,
     ...(IS_TESTNET && { apyWarning: "Testnet environment — APY figures reflect real on-chain IRM state but testnet liquidity/utilization is not representative of mainnet. KSKD and IGRA use static oracle prices (no live market data pre-TGE). Treat as indicative only." }),
     status: !markets.length || markets.some(market => market.status === ReadStatus.Partial) ? ReadStatus.Partial : ReadStatus.Available,
-    oracle: { status: oracleStatus, reason: !markets.length ? "No active reserves" : failures.length ? failures.map(m => m.asset + " (" + m.address + "): " + m.gaps.filter(g => g.field === GapField.PriceUSD).map(g => g.reason).join("; ")).join("; ") : null },
+    oracle: { status: oracleStatus, reason: !markets.length ? "No active reserves" : failures.length ? boundReason(failures.map(m => m.asset + " (" + m.address + "): " + m.gaps.filter(g => g.field === GapField.PriceUSD).map(g => g.reason).join("; ")).join("; ")) : null },
     markets,
   };
 }

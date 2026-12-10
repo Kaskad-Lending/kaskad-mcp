@@ -3,7 +3,7 @@ import type { FreshIgraOptions } from "../igra-prices.js";
 import { isAddress } from "ethers";
 import { CallFailure } from "../rpc.js";
 import { PriceSource } from "../robinhood-codec.js";
-import { ReadGap, ReadStatus } from "../read-state.js";
+import { ReadGap, ReadStatus, boundReason } from "../read-state.js";
 
 export enum AlertLevel {
   Safe = "safe",
@@ -51,7 +51,7 @@ export function classifyHealthFactor(position: PositionResult, threshold: number
   const provenance = {
     status: position.status,
     accountPriceSource: position.accountPriceSource,
-    gaps: [...position.gaps, ...position.positions.flatMap(p => p.gaps.map(gap => ({ ...gap, reason: `${p.asset} (${p.address}): ${gap.reason}` })))],
+    gaps: [...position.gaps, ...position.positions.flatMap(p => p.gaps.map(gap => ({ ...gap, reason: boundReason(`${p.asset} (${p.address}): ${gap.reason}`) })))],
   };
 
   if (hf === HealthFactorSentinel.Infinite) {
@@ -80,7 +80,15 @@ export function classifyHealthFactor(position: PositionResult, threshold: number
   return { ...account, alert: hf < threshold, alertLevel, message, threshold, recommendedAction, ...provenance };
 }
 
-/** Check whether a wallet's health factor is below `threshold`; for agent monitoring loops that act on `alert: true`. */
+const addressError = (given: string | HealthFactorRequest): HealthFactorError => ({ error: "Invalid Ethereum address", details: given });
+const thresholdError = (given: unknown): HealthFactorError => ({ error: "Threshold must be between 1.0 and 10.0", details: `Got: ${given}` });
+
+/** What `checkHealthFactor` returns for `address` with a threshold argument `given` that is not a number. */
+export function refuseThreshold(address: string, given: unknown): HealthFactorError {
+  return isAddress(address) ? thresholdError(given) : addressError(address);
+}
+
+/** Check whether a wallet's health factor is below `threshold`; refuses a threshold that is not a finite number in (1, 10]. */
 export async function checkHealthFactor(
   input: string | HealthFactorRequest,
   thresholdArg: number = 1.5,
@@ -90,10 +98,10 @@ export async function checkHealthFactor(
   const threshold = typeof input === "string" ? thresholdArg : (input.threshold ?? thresholdArg);
 
   if (!isAddress(userAddress)) {
-    return { error: "Invalid Ethereum address", details: typeof input === "string" ? userAddress : input };
+    return addressError(typeof input === "string" ? userAddress : input);
   }
-  if (threshold <= 1.0 || threshold > 10) {
-    return { error: "Threshold must be between 1.0 and 10.0", details: `Got: ${threshold}` };
+  if (!Number.isFinite(threshold) || threshold <= 1.0 || threshold > 10) {
+    return thresholdError(threshold);
   }
 
   const position = await getPosition(userAddress, options);

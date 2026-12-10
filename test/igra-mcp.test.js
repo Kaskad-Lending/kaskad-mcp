@@ -126,6 +126,25 @@ describe("igra mcp: stdio entry point", () => {
     assert.deepEqual(stub.refusedConnections(server.out.stderr), []);
   });
 
+  it("answers checkHealthFactor with threshold \"2\" as with 2, with 1.5 when it is absent, and refuses \"abc\" with the threshold error", async (t) => {
+    const signedAt = BigInt(Math.floor(Date.now() / 1000)) - 30n;
+    const igra = await stub.startIgra(t, { payload: (chain) => stub.signedPayload(chain, signedAt) });
+    const server = startServer(t, igra.env({ MCP_HEALTH_PORT: "0" }));
+    const check = async (threshold) => {
+      const answer = await server.request("tools/call", { name: "checkHealthFactor", arguments: { address: stub.USER, threshold } });
+      assert.equal(answer.error, undefined);
+      return JSON.parse(answer.result.content[0].text);
+    };
+    const [fromString, fromNumber, absent, refused] = [await check("2"), await check(2), await check(undefined), await check("abc")];
+
+    assert.deepEqual(fromString, fromNumber);
+    assert.deepEqual(pick(fromNumber, ["accountPriceSource", "healthFactor", "threshold", "alert"]), {
+      accountPriceSource: "fresh-signed", healthFactor: 2, threshold: 2, alert: false,
+    });
+    assert.deepEqual(pick(absent, ["healthFactor", "threshold"]), { healthFactor: 2, threshold: 1.5 });
+    assert.deepEqual(refused, { error: "Threshold must be between 1.0 and 10.0", details: "Got: abc" });
+  });
+
   it("names the configured network, and not the other one, in the getMarkets, getPosition and checkHealthFactor descriptions", async (t) => {
     const readTools = ["getMarkets", "getPosition", "checkHealthFactor"];
     const networks = [["mainnet", "Igra Mainnet", "Igra Galleon Testnet"], [undefined, "Igra Galleon Testnet", "Igra Mainnet"]];

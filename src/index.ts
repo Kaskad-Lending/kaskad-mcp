@@ -14,7 +14,7 @@ import { getGovernanceParams } from "./tools/getGovernanceParams.js";
 import { supplyAsset, borrowAsset, repayAsset, withdrawAsset, supplyNativeIKAS, withdrawNativeIKAS, setCollateral } from "./tools/executeTransaction.js";
 import { getEmissions, getUserRewards } from "./tools/getTokenomics.js";
 import { stakeKSKD, unstakeKSKD, getStakingInfo } from "./tools/manageStaking.js";
-import { checkHealthFactor } from "./tools/checkHealthFactor.js";
+import { checkHealthFactor, refuseThreshold } from "./tools/checkHealthFactor.js";
 import { claimKSKDRewards } from "./tools/claimRewards.js";
 import { NETWORK_LABEL } from "./config.js";
 
@@ -260,9 +260,10 @@ const TOOLS: Tool[] = [
     description:
       `Check a wallet's health factor on ${NETWORK_LABEL} against a threshold above 1.0 and at most 10 (default 1.5). ` +
       "Returns alert:true if HF is below threshold. " +
-      "Use in agent monitoring loops: call on a cron interval and trigger repay() or supply() when alert:true. " +
+      "Use in agent monitoring loops: call on a cron interval and trigger repay() or supply() when alert:true or alertLevel is danger or critical. " +
       "Alert levels: safe | warning (below threshold) | danger (HF < 1.2) | critical (HF < 1.05, liquidation imminent) | " +
-      "no_position (no debt, HF \"∞\"). status and accountPriceSource come from getPosition; gaps holds its account and position gaps. " +
+      "no_position (HF above 1e12, as for an account without debt, shown as \"∞\"). danger and critical do not depend on the threshold, so either can come with alert:false. " +
+      "status and accountPriceSource come from getPosition; gaps holds its account and position gaps. " +
       "A result with an error key has no health factor: do not act on it and do not read it as safe.",
     inputSchema: {
       type: "object",
@@ -282,6 +283,14 @@ const TOOLS: Tool[] = [
 ];
 
 // ─── Server setup ──────────────────────────────────────────────────────────────
+
+/** checkHealthFactor `threshold` argument: absent is 1.5, a number or a string holding a finite number is that number, anything else null. */
+function thresholdArgument(value: unknown): number | null {
+  if (value === undefined || value === null) return 1.5;
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
+  return null;
+}
 
 const SERVER_NAME = "kaskad-mcp";
 const SERVER_VERSION = "1.0.0";
@@ -396,9 +405,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "checkHealthFactor": {
-        const { address, threshold } = (args ?? {}) as { address?: string; threshold?: number };
+        const { address, threshold } = (args ?? {}) as { address?: string; threshold?: unknown };
         if (!address) return { content: [{ type: "text", text: JSON.stringify({ error: "Missing required parameter: address" }) }] };
-        result = await checkHealthFactor(address, threshold ?? 1.5);
+        const thresholdValue = thresholdArgument(threshold);
+        result = thresholdValue === null ? refuseThreshold(address, threshold) : await checkHealthFactor(address, thresholdValue);
         break;
       }
 

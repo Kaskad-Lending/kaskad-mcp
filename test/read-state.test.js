@@ -28,8 +28,8 @@ describe("readError", () => {
   });
 
   it("reads revert data from error.data", () => {
-    const error = Object.assign(new Error("RPC error: execution reverted"), { data: "0xdeadbeef" });
-    assert.deepEqual(readError(error), { reason: "RPC error: execution reverted", data: "0xdeadbeef" });
+    const error = Object.assign(new Error("contract call reverted: custom error 0xdeadbeef"), { data: "0xdeadbeef" });
+    assert.deepEqual(readError(error), { reason: "contract call reverted: custom error 0xdeadbeef", data: "0xdeadbeef" });
   });
 
   it("stringifies a thrown non-error value", () => {

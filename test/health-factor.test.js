@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 
 const { summarizeAccount, HealthFactorSentinel } = require("../dist/tools/getPosition.js");
 const { classifyHealthFactor, AlertLevel } = require("../dist/tools/checkHealthFactor.js");
-const { ReadStatus } = require("../dist/read-state.js");
+const { ReadStatus, MAX_REASON_LENGTH } = require("../dist/read-state.js");
 const { PriceSource } = require("../dist/robinhood-codec.js");
 
 const USER = "0x1111111111111111111111111111111111111111";
@@ -113,6 +113,14 @@ describe("classifyHealthFactor", () => {
       { field: "signedAccountData", reason: "Fresh signed Igra prices unavailable for one or more reserves" },
       { field: "priceUSD", reason: `WETH (${WETH}): execution reverted` },
     ]);
+  });
+
+  it("bounds a position reason of MAX_REASON_LENGTH characters to MAX_REASON_LENGTH after the asset prefix", () => {
+    const entry = { asset: "WETH", address: WETH, supplied: 1, borrowed: 0, suppliedUSD: null, borrowedUSD: 0, gaps: [{ field: "priceUSD", reason: "x".repeat(MAX_REASON_LENGTH) }] };
+    const [gap] = classifyHealthFactor(position([3000n * 10n ** 8n, 2000n * 10n ** 8n, 0n, 8250n, 8000n, 2n * WAD], { positions: [entry] }), 1.5).gaps;
+    assert.equal(gap.reason.length, MAX_REASON_LENGTH);
+    assert.ok(gap.reason.startsWith(`WETH (${WETH}): xxx`), gap.reason);
+    assert.ok(gap.reason.endsWith("…"));
   });
 
   it("keeps the previous output keys first, in order", () => {

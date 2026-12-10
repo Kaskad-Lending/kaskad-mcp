@@ -221,6 +221,10 @@ function createChain() {
     silentSelectors: new Set(),
     // Selectors of eth_calls whose connection is closed unanswered, as is that of any batch holding one.
     droppedSelectors: new Set(),
+    // Selectors of eth_calls answered with HTTP 503, as is any batch holding one.
+    httpErrorSelectors: new Set(),
+    // Message of a JSON-RPC error (code -32000) that answers `request` instead of its result; null answers it.
+    rpcErrorMessage: () => null,
     // On the first request `outageStarts(items)` accepts: drop every connection and refuse new ones for this many milliseconds.
     outageMs: 0,
     outageStarts: (items) => items.some((item) => item.method === "eth_call"),
@@ -398,6 +402,8 @@ function logRequest(chain, request) {
 
 function answer(chain, request) {
   const reply = { jsonrpc: "2.0", id: request.id };
+  const message = chain.rpcErrorMessage(request);
+  if (message !== null) return { ...reply, error: { code: -32000, message } };
   try {
     switch (request.method) {
       case "eth_chainId":
@@ -453,6 +459,11 @@ async function startRpc(chain) {
     if (chain.silent || (chain.silentCalls && hasCall) || callsAny(chain.silentSelectors)) return;
     if (callsAny(chain.droppedSelectors)) {
       request.socket.destroy();
+      return;
+    }
+    if (callsAny(chain.httpErrorSelectors)) {
+      response.writeHead(503, { "content-type": "text/plain" });
+      response.end("upstream detail");
       return;
     }
     if (chain.outageMs > 0 && chain.outageStarts(items)) {

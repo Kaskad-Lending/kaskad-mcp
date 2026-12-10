@@ -51,7 +51,7 @@ A signed price is used when the service returns exactly one entry for the asset'
 `status` is `available` when every value was read and `partial` when at least one was not, except `kskdPriceUSD` (see [`null`](#null)). Each other value that was not read is listed in `gaps` as `{ "field", "reason", "data"? }`: `reason` is the failure text (at most 300 characters, cut with `…`) and `data` is revert data when the call returned some. A stored read that reverted has the reason `contract call reverted: <error name or 4-byte selector>` or `contract call reverted: revert without data`.
 
 - `getMarkets`: each market has its own `status` and `gaps`. The top-level `status` is `partial` when any market is partial or no market is listed. `oracle.status` is `available`, `partial` or `unavailable` by how many markets have a `priceUSD`; `oracle.reason` joins the `priceUSD` reasons.
-- `getPosition`: `gaps` holds account-level gaps and each entry of `positions` has its own `gaps`; `status` is `partial` when any of them is non-empty. `positions` lists a reserve unless both balances were read as zero.
+- `getPosition`: `gaps` holds account-level gaps and each entry of `positions` has its own `gaps`; `status` is `partial` when any of them is non-empty. `positions` leaves out a reserve whose two balances were read as zero, unless its decimals were not read: that reserve is listed with a `decimals` gap and `supplied` and `borrowed` `null`.
 - `checkHealthFactor`: `gaps` holds the account gaps followed by every position gap, its reason prefixed with `<asset> (<address>): `.
 
 | `field` | Meaning |
@@ -60,12 +60,12 @@ A signed price is used when the service returns exactly one entry for the asset'
 | `borrowed` | The position's debt balance was not read; `borrowed` and `borrowedUSD` are `null`. |
 | `decimals` | Token decimals were not read; the token amounts and USD values of that market or position are `null`. |
 | `eligibility` | Emission eligibility was not read; the `eligibility` values are `null` or `n/a` and its `note` is `Eligibility unavailable`. |
-| `emissionAPY` | Rewards were not read, the KSKD price was not read while `pendingKSKDRewards` is not `0` (reason prefixed with `KSKD price: `), or total collateral is zero; `netPositionAPYWithEmissions` is `null`. |
-| `positionAPY` | `avgSupplyAPY` and `netPositionAPY` are `null` (account valuation or markets unavailable), or one position is left out of them (reason prefixed with `<asset> (<address>): `). |
+| `emissionAPY` | Rewards were not read (`pendingKSKDRewards` is `null`), the KSKD price was not read while `pendingKSKDRewards` is not `0`, `null` included (reason prefixed with `KSKD price: `), or `pendingKSKDRewards` is above `0` with total collateral zero; `netPositionAPYWithEmissions` is `null`. With `pendingKSKDRewards` `0` it equals `netPositionAPY`. |
+| `positionAPY` | `avgSupplyAPY` and `netPositionAPY` are `null` (account valuation or markets unavailable), or one position without market rates or a USD value is left out of them (reason prefixed with `<asset> (<address>): `): they are computed over the other positions, and are `null` when every held position is left out. A wallet without positions has `0` for both. |
 | `priceSource` | Chain 38833 only: the asset has no fresh signed price; the reason is its signed-path error and the price falls back to `stored` or `unavailable`. |
 | `priceUSD` | No on-chain price was read: the price oracle base check (USD / 1e8) or `getAssetPrice` failed, or the price was not positive; `priceSource` is `unavailable`. |
 | `reserve` | `getReserveData` failed; the APYs, totals and reserve factor of that market, or the balances of that position, are `null`. |
-| `signedAccountData` | Chain 38833 only: the account was not valued with signed prices; the reason lists `<asset>: <error>` per position and the account falls back to `stored`. |
+| `signedAccountData` | Chain 38833 only: the account was not valued with signed prices; the reason lists `<asset>: <error>` per position, or holds the error alone when the wallet has no position (such as `no fresh signed prices to apply`), and the account falls back to `stored`. |
 | `stakedKSKD` | The stKSKD balance was not read; `staking.stakedKSKD` is `null`. |
 | `supplied` | The position's supply balance was not read; `supplied` and `suppliedUSD` are `null`. |
 | `symbol` | The token symbol was not read; `asset` holds the token address. |
@@ -74,7 +74,7 @@ A signed price is used when the service returns exactly one entry for the asset'
 
 ### `null`
 
-`null` means the value was not read or does not apply. It never stands for zero: a value read as zero is `0`. A value computed from a `null` input is `null` too. A value that was not read has a gap naming the cause, except `kskdPriceUSD`: it is always the price oracle's stored `getAssetPrice`, has no `priceSource`, and a failed read adds an `emissionAPY` gap only while `pendingKSKDRewards` is not `0`. These `null`s have no gap:
+`null` means the value was not read or does not apply. It never stands for zero: a value read as zero is `0`. A value computed from a `null` input is `null` too, except `avgSupplyAPY` and `netPositionAPY`, which leave out a position without market rates or a USD value and are `null` only when every held position is left out (see [`positionAPY`](#status-and-gaps)); `netPositionAPYWithEmissions` is `null` whenever `netPositionAPY` is. A value that was not read has a gap naming the cause, except `kskdPriceUSD`: it is always the price oracle's stored `getAssetPrice`, has no `priceSource`, and a failed read adds an `emissionAPY` gap only while `pendingKSKDRewards` is not `0`. These `null`s have no gap:
 
 - `priceTimestamp` and `priceAgeSeconds` of a price that is not `fresh-signed`;
 - `signedPriceError` of a `fresh-signed` market and of every market on testnet;
@@ -91,7 +91,7 @@ It says how `totalCollateralUSD`, `totalDebtUSD`, `availableBorrowsUSD`, `ltv`, 
 - `stored`: the pool's `getUserAccountData` at `latest` with on-chain prices. On chain 38833 a `signedAccountData` gap says why the signed valuation was not used.
 - `unavailable`: neither read succeeded; every account value is `null` and an `accountData` gap says why.
 
-A position's `priceSource` can differ from `accountPriceSource`: positions are priced one by one, the account in one read. `healthFactor` is the pool's value truncated to 4 decimals, or `"∞"` when the account has no debt.
+A position's `priceSource` can differ from `accountPriceSource`: positions are priced one by one, the account in one read. `healthFactor` is the pool's value truncated to 4 decimals, or `"∞"` when that value is above 1e12, which is how the pool reports an account without debt.
 
 ### `checkHealthFactor` results
 
@@ -101,9 +101,9 @@ A position's `priceSource` can differ from `accountPriceSource`: positions are p
 | `danger` | 1.05 ≤ `healthFactor` < 1.2 |
 | `warning` | 1.2 ≤ `healthFactor` < `threshold` |
 | `safe` | `healthFactor` ≥ 1.2 and ≥ `threshold` |
-| `no_position` | No debt: `healthFactor` is `"∞"` and `alert` is `false` |
+| `no_position` | `healthFactor` is `"∞"` (above 1e12, as for an account without debt) and `alert` is `false` |
 
-`alert` is `healthFactor < threshold`. `critical` and `danger` do not depend on `threshold`, so with a threshold below 1.2 a `danger` result has `alert: false`.
+`alert` is `healthFactor < threshold`; `critical` and `danger` do not depend on `threshold`, so `alert` does not follow `alertLevel`. With threshold 1.01 a health factor of 1.03 is `critical` with `alert: false`; with threshold 1.1 a health factor of 1.06 is `danger` with `alert: true`. Read `alertLevel`, not `alert` alone.
 
 A result with an `error` key carries no health factor: do not act on it and do not read it as `safe`. Such results are normal tool content without `isError`:
 
@@ -112,14 +112,14 @@ A result with an `error` key carries no health factor: do not act on it and do n
 | `Health factor unavailable: incomplete account valuation` | `details`: the account gaps | The account values were not read. |
 | `On-chain read failed` | `detail`, `rpc`, `data` when revert data exists | A read outside the gap rules failed, such as the reserve list. |
 | `Invalid Ethereum address` | `details`: the input | The address is not a valid address. |
-| `Threshold must be between 1.0 and 10.0` | `details`: `Got: <threshold>` | `threshold` ≤ 1.0 or > 10; 1.0 itself is refused. |
+| `Threshold must be between 1.0 and 10.0` | `details`: `Got: <threshold>` | `threshold` is not a finite number, or is ≤ 1.0 or > 10; 1.0 itself is refused. A string holding a finite number, such as `"2"`, is read as that number; any other string or non-number is refused. |
 | `Missing required parameter: address` | none | No `address` argument. |
 
 `getPosition` returns the same `Invalid Ethereum address`, `On-chain read failed` and `Missing required parameter: address` results. `getMarkets` returns `{ "error": "Market enumeration failed before pricing", "rpc", "detail" }` when the block number or the reserve list was not read. Only an exception inside the server is flagged `isError: true`, with `{ "error" }`.
 
 ### Which block a value comes from
 
-A signed read checks the RPC chain id, pins the latest block once and sends each of its `eth_call`s at that block through a provider that allows only `eth_chainId`, `eth_blockNumber` and `eth_call`. Read at the pinned block:
+A signed read checks the RPC chain id, pins the latest block once and sends each of its `eth_call`s at that block through a provider that allows only `eth_chainId`, `eth_blockNumber`, `eth_getBlockByNumber` and `eth_call`. Read at the pinned block:
 
 - the asset's feed (`getSourceOfAsset`), its `assetId` and `oracle`, `validSigner` and the `updatePrice` simulation;
 - the wrapper's `getReservesData` and `getUserAccountData` simulations, which give every `fresh-signed` price and the `fresh-signed` account values, and the deployment checks before them;

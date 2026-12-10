@@ -87,7 +87,7 @@ The Igra server (`dist/index.js`) serves one network per process. `KASKAD_NETWOR
 | Subgraph | `https://kaskad.live/subgraphs/name/igra-mainnet-aave-v3` | `https://testnet.kaskad.live/subgraphs/name/galleon-testnet-aave-v3` |
 | Signed prices | `https://nuntius.kaskad.live/prices` | not requested |
 
-> **Gas note:** Igra Galleon requires a minimum gas price of 2000 Gwei; the server sends every transaction at 2000 Gwei on either network. `eth_estimateGas` underestimates, so transactions use static gas limits (`1_700_000n` for pool operations); only the aToken approval before a native iKAS withdrawal is estimated.
+> **Gas note:** Igra Galleon requires a minimum gas price of 2000 Gwei; the server sends every transaction at 2000 Gwei on either network. `eth_estimateGas` underestimates, so each transaction is sent with a fixed gas limit set per operation; only the aToken approval before a native iKAS withdrawal is estimated.
 
 ### Environment variables
 

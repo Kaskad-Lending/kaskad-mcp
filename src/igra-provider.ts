@@ -20,6 +20,19 @@ const UNREACHABLE_CODES: ReadonlySet<string> = new Set([
   "ENETUNREACH",
 ]);
 
+/** Transport failure text of every Igra read path; the raw error stays in `cause`. */
+export enum RpcFailure {
+  Timeout = "RPC request timeout",
+  Unreachable = "RPC unreachable",
+  Failed = "RPC request failed",
+  Cancelled = "RPC request cancelled",
+}
+
+/** `RpcFailure.Failed` with the HTTP status of a non-2xx reply; the response body is left out. */
+export function httpStatusFailure(status: number): string {
+  return `${RpcFailure.Failed}: HTTP ${status}`;
+}
+
 export interface IgraReadOptions {
   readonly endpoints?: IgraEndpoints;
   readonly timeouts?: IgraTimeouts;
@@ -56,14 +69,18 @@ export function igraErrorText(error: unknown): string {
   if (error instanceof IgraPriceError || error instanceof RobinhoodReadError) return error.message;
   const revert = revertDataOf(error);
   if (revert !== null) return `contract call reverted: ${revertName(revert)}`;
-  if (isError(error, "TIMEOUT")) return "RPC request timeout";
+  if (isError(error, "TIMEOUT")) return RpcFailure.Timeout;
   if (isError(error, "BAD_DATA") || isError(error, "BUFFER_OVERRUN")) return "contract returned undecodable data";
   if (isError(error, "CALL_EXCEPTION")) return "contract call failed";
-  if (isError(error, "NETWORK_ERROR")) return "RPC unreachable";
-  if (isError(error, "SERVER_ERROR") || isError(error, "UNKNOWN_ERROR")) return "RPC request failed";
-  if (isError(error, "UNSUPPORTED_OPERATION")) return "RPC request cancelled";
+  if (isError(error, "NETWORK_ERROR")) return RpcFailure.Unreachable;
+  if (isError(error, "SERVER_ERROR")) {
+    const status = error.response?.statusCode;
+    return status === undefined ? RpcFailure.Failed : httpStatusFailure(status);
+  }
+  if (isError(error, "UNKNOWN_ERROR")) return RpcFailure.Failed;
+  if (isError(error, "UNSUPPORTED_OPERATION")) return RpcFailure.Cancelled;
   const code = nodeErrorCode(error);
-  if (typeof code === "string" && UNREACHABLE_CODES.has(code)) return "RPC unreachable";
+  if (typeof code === "string" && UNREACHABLE_CODES.has(code)) return RpcFailure.Unreachable;
   return "signed price read failed";
 }
 
