@@ -1,8 +1,9 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const { id } = require("ethers");
+const { AbiCoder, id } = require("ethers");
 const stub = require("./helpers/igra-stub.js");
 const { MAX_REASON_LENGTH } = require("../dist/read-state.js");
+const { IGRA_TIMEOUTS } = require("../dist/config.js");
 
 const [USDC, USDT, WETH, CBBTC, IKAS] = [1, 2, 3, 4, 5].map((index) => stub.fakeAddress(`d${index}`));
 const SIGNED_AT = new Date(Number(stub.NOW - 30n) * 1000).toISOString();
@@ -281,28 +282,38 @@ describe("igra tools: unavailable values", () => {
     assert.deepEqual(health.details, result.gaps);
   });
 
+  const STORED_READS = [GET_ASSET_PRICE, GET_USER_ACCOUNT_DATA];
+  /** Makes the stored USDC price and account reads revert with `data`. */
+  const reverting = (data) => (chain) => {
+    chain.storedPriceReverts.set(USDC.toLowerCase(), data);
+    chain.storedAccountRevert = data;
+  };
+  /** Adds the stored price and account selectors to the chain knob `knob`. */
+  const failing = (knob) => (chain) => {
+    for (const selector of STORED_READS) chain[knob].add(selector);
+  };
+  /** Answers the stored price and account reads with a JSON-RPC error of `message` and no data. */
+  const answering = (message) => (chain) => {
+    chain.rpcErrorMessage = (request) =>
+      request.method === "eth_call" && STORED_READS.includes(String(request.params[0].data).slice(0, 10)) ? message : null;
+  };
+  const builtinRevert = (signature, type, value) => id(signature).slice(0, 10) + AbiCoder.defaultAbiCoder().encode([type], [value]).slice(2);
+  const ERROR_STRING = builtinRevert("Error(string)", "string", "market paused");
+  const PANIC_OVERFLOW = builtinRevert("Panic(uint256)", "uint256", 0x11n);
   const storedFailures = [
-    ["a revert with known error data", stub.STALE_OBSERVATION, "contract call reverted: StaleObservation"],
-    ["a revert with unknown error data", stub.UNKNOWN_ERROR, `contract call reverted: custom error ${stub.UNKNOWN_ERROR}`],
-    ["a revert without data", "0x", "contract call reverted: revert without data"],
-    ["a dropped connection", "droppedSelectors", "RPC unreachable"],
-    ["an HTTP error status", "httpErrorSelectors", "RPC request failed: HTTP 503"],
+    ["a revert with known error data", reverting(stub.STALE_OBSERVATION), "contract call reverted: StaleObservation", stub.STALE_OBSERVATION],
+    ["a revert with unknown error data", reverting(stub.UNKNOWN_ERROR), `contract call reverted: custom error ${stub.UNKNOWN_ERROR}`, stub.UNKNOWN_ERROR],
+    ["a revert without data", reverting("0x"), "contract call reverted: revert without data", "0x"],
+    ["an Error(string) revert", reverting(ERROR_STRING), 'contract call reverted: Error("market paused")', ERROR_STRING],
+    ["a Panic(uint256) revert", reverting(PANIC_OVERFLOW), "contract call reverted: Panic(0x11)", PANIC_OVERFLOW],
+    ["a revert named only in the node's message", answering("execution reverted: market paused"), "contract call reverted: execution reverted: market paused", null],
+    ["a dropped connection", failing("droppedSelectors"), "RPC unreachable", null],
+    ["an HTTP error status", failing("httpErrorSelectors"), "RPC request failed: HTTP 503", null],
+    ["a reply body that is not JSON", failing("nonJsonSelectors"), "RPC request failed", null],
   ];
-  for (const [name, failure, reason] of storedFailures) {
+  for (const [name, arrange, reason, data] of storedFailures) {
     it(`reports ${name} of the stored price and account reads as "${reason}" in market, oracle and accountData reasons`, async (t) => {
-      const data = failure.startsWith("0x") ? failure : null;
-      const igra = await stub.startIgra(t, {
-        payload: payloadWithout(0),
-        arrange: (chain) => {
-          if (data === null) {
-            chain[failure].add(GET_ASSET_PRICE);
-            chain[failure].add(GET_USER_ACCOUNT_DATA);
-          } else {
-            chain.storedPriceReverts.set(USDC.toLowerCase(), data);
-            chain.storedAccountRevert = data;
-          }
-        },
-      });
+      const igra = await stub.startIgra(t, { payload: payloadWithout(0), arrange });
       const [markets, result, health] = await answers(igra, ALL_TOOLS);
       const gap = (field) => ({ field, reason, ...(data === null ? {} : { data }) });
 
@@ -313,22 +324,27 @@ describe("igra tools: unavailable values", () => {
     });
   }
 
-  it("reports an HTTP 503 reply to the signed account and eligibility calls as \"RPC request failed: HTTP 503\" without its body", async (t) => {
-    const failed = "RPC request failed: HTTP 503";
-    const igra = await stub.startIgra(t, {
-      arrange: (chain) => {
-        chain.httpErrorSelectors.add(stub.WRAPPER_ABI.getFunction("getUserAccountData").selector);
-        chain.httpErrorSelectors.add(stub.STRATEGY_ABI.getFunction("userEpochState").selector);
-      },
-    });
-    const [result] = await answers(igra, [["getPosition", stub.USER]]);
+  const signedFailures = [
+    ["an HTTP 503 reply", "httpErrorSelectors", "RPC request failed: HTTP 503"],
+    ["a reply body that is not JSON", "nonJsonSelectors", "RPC request failed"],
+  ];
+  for (const [name, knob, failed] of signedFailures) {
+    it(`reports ${name} to the signed account and eligibility calls as "${failed}" without the body`, async (t) => {
+      const igra = await stub.startIgra(t, {
+        arrange: (chain) => {
+          chain[knob].add(stub.WRAPPER_ABI.getFunction("getUserAccountData").selector);
+          chain[knob].add(stub.STRATEGY_ABI.getFunction("userEpochState").selector);
+        },
+      });
+      const [result] = await answers(igra, [["getPosition", stub.USER]]);
 
-    assert.equal(result.accountPriceSource, "stored");
-    assert.deepEqual(result.gaps, [
-      { field: "signedAccountData", reason: `USDC: ${failed}; WETH: ${failed}` },
-      { field: "eligibility", reason: failed },
-    ]);
-  });
+      assert.equal(result.accountPriceSource, "stored");
+      assert.deepEqual(result.gaps, [
+        { field: "signedAccountData", reason: `USDC: ${failed}; WETH: ${failed}` },
+        { field: "eligibility", reason: failed },
+      ]);
+    });
+  }
 
   it("keeps get_position fresh-signed without gaps when only a reserve the user does not hold lacks a signed price", async (t) => {
     const igra = await stub.startIgra(t, { payload: payloadWithout(4) });
@@ -614,5 +630,18 @@ describe("igra tools: silent RPC", () => {
       { field: "eligibility", reason: "RPC request timeout" },
     ]);
     assert.equal(result.eligibility.note, "Eligibility unavailable");
+  });
+
+  it("reports a stored account read the RPC never answers as \"RPC request timeout\" once IGRA_TIMEOUTS.rpcMs has passed", async (t) => {
+    const igra = await stub.startIgra(t, { payload: payloadWithout(0), arrange: (chain) => chain.silentSelectors.add(GET_USER_ACCOUNT_DATA) });
+    const child = await igra.runTools([["getPosition", stub.USER]], { limitMs: IGRA_TIMEOUTS.rpcMs + 20_000 });
+    assert.deepEqual(child.refused, []);
+    assert.equal(child.code, 0, child.stderr);
+    const [result] = child.report;
+
+    assert.deepEqual(result.gaps.filter((gap) => gap.field === "accountData"), [{ field: "accountData", reason: "RPC request timeout" }]);
+    const startAndOtherReadsMs = 6_000;
+    assert.ok(child.elapsedMs >= IGRA_TIMEOUTS.rpcMs, `${child.elapsedMs} ms`);
+    assert.ok(child.elapsedMs < IGRA_TIMEOUTS.rpcMs + startAndOtherReadsMs, `${child.elapsedMs} ms`);
   });
 });

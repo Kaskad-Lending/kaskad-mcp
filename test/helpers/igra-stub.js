@@ -223,6 +223,8 @@ function createChain() {
     droppedSelectors: new Set(),
     // Selectors of eth_calls answered with HTTP 503, as is any batch holding one.
     httpErrorSelectors: new Set(),
+    // Selectors of eth_calls answered with HTTP 200 and a body that is not JSON, as is any batch holding one.
+    nonJsonSelectors: new Set(),
     // Message of a JSON-RPC error (code -32000) that answers `request` instead of its result; null answers it.
     rpcErrorMessage: () => null,
     // On the first request `outageStarts(items)` accepts: drop every connection and refuse new ones for this many milliseconds.
@@ -466,6 +468,11 @@ async function startRpc(chain) {
       response.end("upstream detail");
       return;
     }
+    if (callsAny(chain.nonJsonSelectors)) {
+      response.writeHead(200, { "content-type": "text/html" });
+      response.end("<html>upstream detail</html>");
+      return;
+    }
     if (chain.outageMs > 0 && chain.outageStarts(items)) {
       const refuseMs = chain.outageMs;
       chain.outageMs = 0;
@@ -548,8 +555,8 @@ async function startIgra(t, { arrange, payload = signedPayload, priceReply, time
   };
   const read = () => freshIgraUpdates(chain.assets.map((asset) => asset.address), options);
   const env = (overrides = {}) => igraEnv({ KASKAD_RPC_URL: rpc.url, KASKAD_SIGNED_PRICES_URL: service.url, ...overrides });
-  const runTools = (calls, { env: overrides, timeouts: limits = timeouts, endpoints, prelude = "" } = {}) =>
-    runChild(prelude + toolCode(calls, { timeouts: limits, endpoints }), env(overrides));
+  const runTools = (calls, { env: overrides, timeouts: limits = timeouts, endpoints, prelude = "", limitMs } = {}) =>
+    runChild(prelude + toolCode(calls, { timeouts: limits, endpoints }), env(overrides), limitMs);
   return { chain, rpc, service, options, read, env, runTools };
 }
 

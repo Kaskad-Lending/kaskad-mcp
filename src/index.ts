@@ -284,7 +284,7 @@ const TOOLS: Tool[] = [
 
 // ─── Server setup ──────────────────────────────────────────────────────────────
 
-/** checkHealthFactor `threshold` argument: absent is 1.5, a number or a string holding a finite number is that number, anything else null. */
+/** checkHealthFactor `threshold` argument: absent or null is 1.5, a number is itself, a non-blank string is `Number(value)` when finite, anything else null. */
 function thresholdArgument(value: unknown): number | null {
   if (value === undefined || value === null) return 1.5;
   if (typeof value === "number") return value;

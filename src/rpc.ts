@@ -1,5 +1,5 @@
 import { readError } from "./read-state.js";
-import { AbiCoder, Interface, InterfaceAbi } from "ethers";
+import { AbiCoder, ErrorDescription, Interface, InterfaceAbi } from "ethers";
 import { IGRA_TIMEOUTS } from "./config.js";
 import { RPC_URL } from "./contracts.js";
 import { RpcFailure, httpStatusFailure } from "./igra-provider.js";
@@ -43,11 +43,40 @@ function transportError(error: unknown): Error {
   return new Error(RpcFailure.Unreachable, { cause: error });
 }
 
-/** Error for a JSON-RPC error reply; a revert reads "contract call reverted: <error name or selector>". */
+/** Error for a JSON-RPC error reply; a revert reads "contract call reverted: <reason>" as `revertReason` words it. */
 function rpcError(reply: { message: string; data?: string; code?: number }): Error & { data?: string; code?: number } {
   const revert = revertDataOf({ info: { error: reply } });
-  const message = revert === null ? `RPC error: ${reply.message}` : `contract call reverted: ${revertName(revert)}`;
+  const message = revert === null ? `RPC error: ${reply.message}` : `contract call reverted: ${revertReason(revert, reply.message)}`;
   return Object.assign(new Error(message), { data: reply.data, code: reply.code });
+}
+
+const BUILTIN_ERRORS = new Interface(["error Error(string)", "error Panic(uint256)"]);
+const SELECTOR_LENGTH = 10; // "0x" and 4 bytes
+const BARE_REVERT = "execution reverted";
+
+/**
+ * `Error("<string>")`, `Panic(0x<code>)`, a known error's name or `custom error 0x<selector>`; without a selector,
+ * the node's message unless it is the bare "execution reverted", else "revert without data".
+ */
+function revertReason(data: string, nodeMessage: unknown): string {
+  if (data.length < SELECTOR_LENGTH) {
+    const message = typeof nodeMessage === "string" ? nodeMessage.trim() : "";
+    return message === "" || message.toLowerCase() === BARE_REVERT ? revertName(data) : message;
+  }
+  return builtinRevert(data) ?? revertName(data);
+}
+
+/** The argument of an `Error(string)` or `Panic(uint256)` revert; null for other or undecodable data. */
+function builtinRevert(data: string): string | null {
+  let parsed: ErrorDescription | null;
+  try {
+    parsed = BUILTIN_ERRORS.parseError(data);
+  } catch {
+    return null; // undecodable arguments read as the selector
+  }
+  if (parsed?.name === "Error") return `Error(${JSON.stringify(String(parsed.args[0]))})`;
+  if (parsed?.name === "Panic") return `Panic(0x${BigInt(parsed.args[0]).toString(16).padStart(2, "0")})`;
+  return null;
 }
 
 /** eth_blockNumber → number */

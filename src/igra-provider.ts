@@ -20,6 +20,9 @@ const UNREACHABLE_CODES: ReadonlySet<string> = new Set([
   "ENETUNREACH",
 ]);
 
+// ethers' `operation` of the error for a reply body that is not JSON.
+const NOT_JSON_OPERATION = "bodyJson";
+
 /** Transport failure text of every Igra read path; the raw error stays in `cause`. */
 export enum RpcFailure {
   Timeout = "RPC request timeout",
@@ -78,7 +81,7 @@ export function igraErrorText(error: unknown): string {
     return status === undefined ? RpcFailure.Failed : httpStatusFailure(status);
   }
   if (isError(error, "UNKNOWN_ERROR")) return RpcFailure.Failed;
-  if (isError(error, "UNSUPPORTED_OPERATION")) return RpcFailure.Cancelled;
+  if (isError(error, "UNSUPPORTED_OPERATION")) return error.operation === NOT_JSON_OPERATION ? RpcFailure.Failed : RpcFailure.Cancelled;
   const code = nodeErrorCode(error);
   if (typeof code === "string" && UNREACHABLE_CODES.has(code)) return RpcFailure.Unreachable;
   return "signed price read failed";

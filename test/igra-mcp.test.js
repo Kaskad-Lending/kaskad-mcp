@@ -126,7 +126,7 @@ describe("igra mcp: stdio entry point", () => {
     assert.deepEqual(stub.refusedConnections(server.out.stderr), []);
   });
 
-  it("answers checkHealthFactor with threshold \"2\" as with 2, with 1.5 when it is absent, and refuses \"abc\" with the threshold error", async (t) => {
+  it("reads checkHealthFactor threshold \"2\", \"0x2\" and \"2e0\" as 2, absent and null as 1.5, and refuses \"abc\", \"\" and \" \" with the threshold error", async (t) => {
     const signedAt = BigInt(Math.floor(Date.now() / 1000)) - 30n;
     const igra = await stub.startIgra(t, { payload: (chain) => stub.signedPayload(chain, signedAt) });
     const server = startServer(t, igra.env({ MCP_HEALTH_PORT: "0" }));
@@ -135,14 +135,28 @@ describe("igra mcp: stdio entry point", () => {
       assert.equal(answer.error, undefined);
       return JSON.parse(answer.result.content[0].text);
     };
-    const [fromString, fromNumber, absent, refused] = [await check("2"), await check(2), await check(undefined), await check("abc")];
+    const fromNumber = await check(2);
+    const fromStrings = [await check("2"), await check("0x2"), await check("2e0")];
+    const defaults = [await check(undefined), await check(null)];
+    const refused = [await check("abc"), await check(""), await check(" ")];
 
-    assert.deepEqual(fromString, fromNumber);
     assert.deepEqual(pick(fromNumber, ["accountPriceSource", "healthFactor", "threshold", "alert"]), {
       accountPriceSource: "fresh-signed", healthFactor: 2, threshold: 2, alert: false,
     });
-    assert.deepEqual(pick(absent, ["healthFactor", "threshold"]), { healthFactor: 2, threshold: 1.5 });
-    assert.deepEqual(refused, { error: "Threshold must be between 1.0 and 10.0", details: "Got: abc" });
+    assert.deepEqual(fromStrings, [fromNumber, fromNumber, fromNumber]);
+    assert.deepEqual(defaults.map((result) => pick(result, ["healthFactor", "threshold"])), [
+      { healthFactor: 2, threshold: 1.5 },
+      { healthFactor: 2, threshold: 1.5 },
+    ]);
+    assert.deepEqual(refused, ["abc", "", " "].map((got) => ({ error: "Threshold must be between 1.0 and 10.0", details: `Got: ${got}` })));
+  });
+
+  it("refuses an invalid address before an invalid threshold", async (t) => {
+    const server = startServer(t, stub.igraEnv({ MCP_HEALTH_PORT: "0" }));
+    const answer = await server.request("tools/call", { name: "checkHealthFactor", arguments: { address: "0x1234", threshold: "abc" } });
+
+    assert.equal(answer.error, undefined);
+    assert.deepEqual(JSON.parse(answer.result.content[0].text), { error: "Invalid Ethereum address", details: "0x1234" });
   });
 
   it("names the configured network, and not the other one, in the getMarkets, getPosition and checkHealthFactor descriptions", async (t) => {
