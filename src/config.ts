@@ -1,19 +1,32 @@
 /**
- * config.ts
- * Network-aware configuration for Kaskad MCP server.
- *
- * Set KASKAD_NETWORK=mainnet to point at mainnet contracts.
- * Defaults to testnet (Igra Galleon) if unset or set to "testnet".
- *
- * All contract addresses, token addresses, RPC URL, chain ID, and
- * subgraph URL are environment-driven. No hardcoded switching logic
- * outside this file.
- *
- * Mainnet values are intentionally left as empty strings — fill them
- * in via environment variables once mainnet is deployed.
+ * Network configuration of the Kaskad MCP server. KASKAD_NETWORK=mainnet selects Igra Mainnet, anything else
+ * the Igra Galleon testnet. Mainnet values have built-in defaults that KASKAD_* environment variables override.
  */
 
 export type NetworkName = "testnet" | "mainnet";
+
+export const IGRA_MAINNET_CHAIN_ID = 38833;
+const DEFAULT_SIGNED_PRICES_URL = "https://nuntius.kaskad.live/prices";
+
+/** Positive safe integer from env `name`, else `fallback`; throws naming the variable and value. */
+function positiveIntegerFromEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = /^[0-9]{1,16}$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive integer chain id, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+/** http(s) URL from env `name`, else `fallback`; throws naming the variable and value. */
+function httpUrlFromEnv(name: string, fallback: string): string {
+  const raw = process.env[name] ?? fallback;
+  if (!URL.canParse(raw) || !/^https?:$/.test(new URL(raw).protocol)) {
+    throw new Error(`${name} must be an http(s) URL, got ${JSON.stringify(raw)}`);
+  }
+  return raw;
+}
 
 export const NETWORK: NetworkName =
   process.env.KASKAD_NETWORK === "mainnet" ? "mainnet" : "testnet";
@@ -71,7 +84,7 @@ const TESTNET = {
 // (updated 2026-05-27). Env vars can override any value at runtime.
 
 const MAINNET = {
-  CHAIN_ID: parseInt(process.env.KASKAD_CHAIN_ID ?? "38833", 10),
+  CHAIN_ID: positiveIntegerFromEnv("KASKAD_CHAIN_ID", IGRA_MAINNET_CHAIN_ID),
   RPC_URL: process.env.KASKAD_RPC_URL ?? "https://rpc.igralabs.com:8545",
   SUBGRAPH_URL: process.env.KASKAD_SUBGRAPH_URL ?? "https://kaskad.live/subgraphs/name/igra-mainnet-aave-v3",
   DAPP_URL: process.env.KASKAD_DAPP_URL ?? "https://app.kaskad.live",
@@ -128,11 +141,34 @@ export const TOKEN_SYMBOLS: Record<string, string> = Object.fromEntries(
 // Active assets map — used for subgraph filtering
 export const ACTIVE_ASSETS: Record<string, string> = TOKENS;
 
-// ─── Startup validation (mainnet only) ───────────────────────────────────────
-
-// Mainnet addresses are now hardcoded — no startup validation needed.
-// Env var overrides are still accepted for any field.
-
 // ─── Network display metadata ────────────────────────────────────────────────
 export const NETWORK_LABEL = NETWORK === "mainnet" ? "Igra Mainnet" : "Igra Galleon Testnet";
 export const IS_TESTNET = NETWORK !== "mainnet";
+
+// ─── Igra signed prices ──────────────────────────────────────────────────────
+
+/** Price service of signed updates; used on Igra Mainnet only. */
+export const SIGNED_PRICES_URL = httpUrlFromEnv("KASKAD_SIGNED_PRICES_URL", DEFAULT_SIGNED_PRICES_URL);
+
+export interface IgraEndpoints {
+  readonly rpcUrl: string;
+  readonly signedPricesUrl: string;
+}
+
+export const IGRA_ENDPOINTS: IgraEndpoints = { rpcUrl: RPC_URL, signedPricesUrl: SIGNED_PRICES_URL };
+
+export interface IgraTimeouts {
+  /** One JSON-RPC HTTP request. */
+  readonly rpcMs: number;
+  /** The signed price service request, body included. */
+  readonly priceServiceMs: number;
+  /** One whole signed price read. */
+  readonly callMs: number;
+}
+
+export const IGRA_TIMEOUTS: IgraTimeouts = { rpcMs: 10_000, priceServiceMs: 8_000, callMs: 20_000 };
+
+/** A signed update older than this, by wall clock, is refused. */
+export const SIGNED_PRICE_MAX_AGE_SECONDS = 3_600n;
+/** A signed update this far ahead of the wall clock is refused. */
+export const SIGNED_PRICE_MAX_FUTURE_SECONDS = 300n;

@@ -57,11 +57,15 @@ export const ROBINHOOD_ENDPOINTS: RobinhoodEndpoints = {
   nuntiusUrl: ROBINHOOD_NUNTIUS_URL,
 };
 
-/** JsonRpcProvider that refuses every JSON-RPC method outside ReadRpcMethod and owns its HTTP connections. */
+/** JsonRpcProvider for one fixed chain that refuses every method outside ReadRpcMethod and owns its HTTP connections. */
 export class ReadOnlyJsonRpcProvider extends JsonRpcProvider {
   readonly #closeConnections: () => void;
 
-  constructor(rpcUrl: string = ROBINHOOD_RPC_URL, timeoutMs: number = ROBINHOOD_TIMEOUTS.rpcMs) {
+  constructor(
+    rpcUrl: string = ROBINHOOD_RPC_URL,
+    timeoutMs: number = ROBINHOOD_TIMEOUTS.rpcMs,
+    chainId: bigint = ROBINHOOD_CHAIN_ID
+  ) {
     const Agent = /^https:/i.test(rpcUrl) ? HttpsAgent : HttpAgent;
     const agent = new Agent({ keepAlive: true });
     const getUrl = FetchRequest.createGetUrlFunc({ agent });
@@ -76,7 +80,7 @@ export class ReadOnlyJsonRpcProvider extends JsonRpcProvider {
       return getUrl(req, signal);
     };
     // staticNetwork stops ethers from probing the chain id itself; readers verify it with an explicit eth_chainId.
-    super(request, Number(ROBINHOOD_CHAIN_ID), { staticNetwork: true });
+    super(request, Number(chainId), { staticNetwork: true });
     this.#closeConnections = () => {
       open = false;
       agent.destroy();
