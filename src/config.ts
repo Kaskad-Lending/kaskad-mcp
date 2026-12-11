@@ -1,19 +1,32 @@
 /**
- * config.ts
- * Network-aware configuration for Kaskad MCP server.
- *
- * Set KASKAD_NETWORK=mainnet to point at mainnet contracts.
- * Defaults to testnet (Igra Galleon) if unset or set to "testnet".
- *
- * All contract addresses, token addresses, RPC URL, chain ID, and
- * subgraph URL are environment-driven. No hardcoded switching logic
- * outside this file.
- *
- * Mainnet values are intentionally left as empty strings — fill them
- * in via environment variables once mainnet is deployed.
+ * Network configuration of the Kaskad MCP server. KASKAD_NETWORK=mainnet selects Igra Mainnet, anything else
+ * the Igra Galleon testnet. Mainnet values have built-in defaults that KASKAD_* environment variables override.
  */
 
 export type NetworkName = "testnet" | "mainnet";
+
+export const IGRA_MAINNET_CHAIN_ID = 38833;
+const DEFAULT_SIGNED_PRICES_URL = "https://nuntius.kaskad.live/prices";
+
+/** Positive safe integer from env `name`, else `fallback`; throws naming the variable and value. */
+function positiveIntegerFromEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = /^[0-9]{1,16}$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive integer chain id, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+/** http(s) URL from env `name`, else `fallback`; throws naming the variable and value. */
+function httpUrlFromEnv(name: string, fallback: string): string {
+  const raw = process.env[name] ?? fallback;
+  if (!URL.canParse(raw) || !/^https?:$/.test(new URL(raw).protocol)) {
+    throw new Error(`${name} must be an http(s) URL, got ${JSON.stringify(raw)}`);
+  }
+  return raw;
+}
 
 export const NETWORK: NetworkName =
   process.env.KASKAD_NETWORK === "mainnet" ? "mainnet" : "testnet";
@@ -34,6 +47,7 @@ const TESTNET = {
     poolProxy:             "0xA1D84fc43f7F2D803a2d64dbBa4A90A9A79E3F24",
     poolAddressesProvider: "0x9DB9797733FE5F734724Aa05D29Fa39563563Af5",
     uiPoolDataProvider:    "0xbe38809914b552f295cD3e8dF2e77b3DA69cBC8b",
+    uiDataProviderWrapper: process.env.KASKAD_CONTRACT_UI_DATA_PROVIDER_WRAPPER ?? "",
     rewardsController:     "0x0eB9dc7DD4eDc2226a20093Ca0515D84b7529468",
     activityTracker:       "0xa11FbfB7E69c3D8443335d30c5E6271bEE78b128",
     kaskadStrategy:        "0x895016f79282D9A5C8faEA7FcB935310042fF836",
@@ -68,11 +82,12 @@ const TESTNET = {
 // ─── Mainnet — Igra Mainnet (chain ID 38833) ────────────────────────────────
 // Addresses sourced from https://reactor.kaskad.live/api/setup/igra_mainnet
 // (updated 2026-05-27). Env vars can override any value at runtime.
+// Built on mainnet only, so testnet neither reads nor validates these variables.
 
-const MAINNET = {
-  CHAIN_ID: parseInt(process.env.KASKAD_CHAIN_ID ?? "38833", 10),
+const MAINNET = NETWORK !== "mainnet" ? null : {
+  CHAIN_ID: positiveIntegerFromEnv("KASKAD_CHAIN_ID", IGRA_MAINNET_CHAIN_ID),
   RPC_URL: process.env.KASKAD_RPC_URL ?? "https://rpc.igralabs.com:8545",
-  SUBGRAPH_URL: process.env.KASKAD_SUBGRAPH_URL ?? "",
+  SUBGRAPH_URL: process.env.KASKAD_SUBGRAPH_URL ?? "https://kaskad.live/subgraphs/name/igra-mainnet-aave-v3",
   DAPP_URL: process.env.KASKAD_DAPP_URL ?? "https://app.kaskad.live",
   EXPLORER_URL: process.env.KASKAD_EXPLORER_URL ?? "https://explorer.igralabs.com",
   DOCS_URL: process.env.KASKAD_DOCS_URL ?? "https://docs.kaskad.live",
@@ -82,6 +97,7 @@ const MAINNET = {
     poolProxy:             process.env.KASKAD_CONTRACT_POOL_PROXY              ?? "0x1Fc4f91E99eFDC90c4B2B8F69fE0b4BFd819a330",
     poolAddressesProvider: process.env.KASKAD_CONTRACT_POOL_ADDRESSES_PROVIDER ?? "0x4e718714BF19c7BBcf402ecA92f971B8a65c716D",
     uiPoolDataProvider:    process.env.KASKAD_CONTRACT_UI_POOL_DATA_PROVIDER   ?? "0xC76656F7dd9B155DaA57430cb5B5b97eAB64B4b5",
+    uiDataProviderWrapper: process.env.KASKAD_CONTRACT_UI_DATA_PROVIDER_WRAPPER ?? "0x072f25f17f8b31a77e7B0e0E4ec10a3E1d75cd1e",
     rewardsController:     process.env.KASKAD_CONTRACT_REWARDS_CONTROLLER      ?? "0xf8dbB86662B63c4a8cF5a88D9517c22bD78C73dB",
     activityTracker:       process.env.KASKAD_CONTRACT_ACTIVITY_TRACKER        ?? "0xBD305cA31Ea88dA80D7e5B48b965B004f6e1aB93",
     kaskadStrategy:        process.env.KASKAD_CONTRACT_KASKAD_STRATEGY         ?? "0x59d9E10B6e6e446A919Ed6d9aaE42178D1069307",
@@ -106,7 +122,7 @@ const MAINNET = {
 
 // ─── Active config export ────────────────────────────────────────────────────
 
-const _cfg = NETWORK === "mainnet" ? MAINNET : TESTNET;
+const _cfg = MAINNET ?? TESTNET;
 
 export const CHAIN_ID = _cfg.CHAIN_ID;
 export const RPC_URL = _cfg.RPC_URL;
@@ -126,11 +142,35 @@ export const TOKEN_SYMBOLS: Record<string, string> = Object.fromEntries(
 // Active assets map — used for subgraph filtering
 export const ACTIVE_ASSETS: Record<string, string> = TOKENS;
 
-// ─── Startup validation (mainnet only) ───────────────────────────────────────
-
-// Mainnet addresses are now hardcoded — no startup validation needed.
-// Env var overrides are still accepted for any field.
-
 // ─── Network display metadata ────────────────────────────────────────────────
 export const NETWORK_LABEL = NETWORK === "mainnet" ? "Igra Mainnet" : "Igra Galleon Testnet";
 export const IS_TESTNET = NETWORK !== "mainnet";
+
+// ─── Igra signed prices ──────────────────────────────────────────────────────
+
+/** Price service of signed updates; the variable is read and validated on Igra Mainnet only. */
+const SIGNED_PRICES_URL =
+  MAINNET === null ? DEFAULT_SIGNED_PRICES_URL : httpUrlFromEnv("KASKAD_SIGNED_PRICES_URL", DEFAULT_SIGNED_PRICES_URL);
+
+export interface IgraEndpoints {
+  readonly rpcUrl: string;
+  readonly signedPricesUrl: string;
+}
+
+export const IGRA_ENDPOINTS: IgraEndpoints = { rpcUrl: RPC_URL, signedPricesUrl: SIGNED_PRICES_URL };
+
+export interface IgraTimeouts {
+  /** One JSON-RPC HTTP request. */
+  readonly rpcMs: number;
+  /** The signed price service request, body included. */
+  readonly priceServiceMs: number;
+  /** One whole signed price read. */
+  readonly callMs: number;
+}
+
+export const IGRA_TIMEOUTS: IgraTimeouts = { rpcMs: 10_000, priceServiceMs: 8_000, callMs: 20_000 };
+
+/** A signed update older than this, by wall clock, is refused. */
+export const SIGNED_PRICE_MAX_AGE_SECONDS = 3_600n;
+/** A signed update this far ahead of the wall clock is refused. */
+export const SIGNED_PRICE_MAX_FUTURE_SECONDS = 300n;

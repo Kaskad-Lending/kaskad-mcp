@@ -7,7 +7,7 @@
     "build": "npx tsc",
     "start": "node dist/index.js",
     "dev": "npx ts-node src/index.ts",
-    "test": "npm run build && node --test test/*.test.js",
+    "test": "npm run build && node --test --test-timeout=120000 test/*.test.js",
     "start:robinhood-readonly": "node dist/robinhood-readonly.js"
   },
   "dependencies": {

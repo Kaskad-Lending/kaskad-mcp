@@ -31,7 +31,7 @@ A second, independent entry point, `dist/robinhood-readonly.js`, serves the Kask
 ```bash
 npm install
 npm run build
-npm test        # pure functions plus the Robinhood server against local stand-ins (no network)
+npm test        # builds, then runs every test against local stand-ins on 127.0.0.1 (no public network)
 node dist/index.js                 # Igra server
 node dist/robinhood-readonly.js    # Robinhood Chain read-only server
 ```
@@ -81,17 +81,44 @@ Add to your MCP client (e.g. Claude Desktop `claude_desktop_config.json`):
 
 ## Network
 
-| Property | Value |
-|----------|-------|
-| Chain ID | 38836 |
-| Network | Igra Galleon Testnet |
-| RPC | `https://galleon-testnet.igralabs.com:8545` |
-| Explorer | `https://explorer.galleon-testnet.igralabs.com` |
-| dApp | `https://testnet.kaskad.live` |
+The Igra server (`dist/index.js`) serves one network per process. `KASKAD_NETWORK=mainnet` selects Igra Mainnet; any other value, or none, selects Igra Galleon Testnet.
 
-> **Gas note:** Igra Galleon requires minimum 2000 Gwei gas price. `eth_estimateGas` underestimates — all transactions use static `gasLimit: 1_700_000n`.
+| Property | Igra Mainnet | Igra Galleon Testnet |
+|----------|--------------|----------------------|
+| `KASKAD_NETWORK` | `mainnet` | unset or any other value |
+| Chain ID | 38833 | 38836 |
+| RPC | `https://rpc.igralabs.com:8545` | `https://galleon-testnet.igralabs.com:8545` |
+| Explorer | `https://explorer.igralabs.com` | `https://explorer.galleon-testnet.igralabs.com` |
+| dApp | `https://app.kaskad.live` | `https://testnet.kaskad.live` |
+| Subgraph | `https://kaskad.live/subgraphs/name/igra-mainnet-aave-v3` | `https://testnet.kaskad.live/subgraphs/name/galleon-testnet-aave-v3` |
+| Signed prices | `https://nuntius.kaskad.live/prices` | not requested |
 
-## Contract Addresses (current deploy)
+> **Gas note:** Igra Galleon requires a minimum gas price of 2000 Gwei; the server sends every transaction at 2000 Gwei on either network. `eth_estimateGas` underestimates, so each transaction is sent with a fixed gas limit set per operation; only the aToken approval before a native iKAS withdrawal is estimated.
+
+### Environment variables
+
+| Variable | Network | Effect |
+|----------|---------|--------|
+| `KASKAD_NETWORK` | both | `mainnet` selects Igra Mainnet; anything else selects the testnet. |
+| `KASKAD_CHAIN_ID` | mainnet | Expected chain id, default 38833. Signed prices are requested only for 38833. On mainnet a value that is not a positive integer stops the server; the testnet does not read it. |
+| `KASKAD_SIGNED_PRICES_URL` | mainnet | Signed price service, default `https://nuntius.kaskad.live/prices`. On mainnet a value that is not an http(s) URL stops the server; the testnet does not read it. |
+| `KASKAD_CONTRACT_UI_DATA_PROVIDER_WRAPPER` | both | UiDataProviderWrapper address, used for signed prices on mainnet. Mainnet default `0x072f25f17f8b31a77e7B0e0E4ec10a3E1d75cd1e`; no testnet default. |
+| `KASKAD_RPC_URL`, `KASKAD_SUBGRAPH_URL`, `KASKAD_DAPP_URL`, `KASKAD_EXPLORER_URL`, `KASKAD_DOCS_URL` | mainnet | Endpoint overrides. |
+| `KASKAD_CONTRACT_PRICE_ORACLE`, `KASKAD_CONTRACT_POOL_PROXY`, `KASKAD_CONTRACT_POOL_ADDRESSES_PROVIDER`, `KASKAD_CONTRACT_UI_POOL_DATA_PROVIDER`, `KASKAD_CONTRACT_REWARDS_CONTROLLER`, `KASKAD_CONTRACT_ACTIVITY_TRACKER`, `KASKAD_CONTRACT_KASKAD_STRATEGY`, `KASKAD_CONTRACT_ST_KSKD_VAULT`, `KASKAD_CONTRACT_GOVERNOR`, `KASKAD_CONTRACT_EMISSION_MANAGER`, `KASKAD_CONTRACT_EMISSION_VAULT`, `KASKAD_CONTRACT_WRAPPED_TOKEN_GATEWAY` | mainnet | Contract address overrides. |
+| `KASKAD_TOKEN_KSKD`, `KASKAD_TOKEN_USDC`, `KASKAD_TOKEN_USDT`, `KASKAD_TOKEN_WETH`, `KASKAD_TOKEN_CBBTC`, `KASKAD_TOKEN_IKAS` | mainnet | Token address overrides; `getMarkets` lists only the reserves of these tokens. |
+| `MCP_WALLET_KEY` | both | Private key for the write tools (see Wallet Setup). |
+| `MCP_HEALTH_PORT` | both | Port of the health HTTP endpoint, default 3001. |
+| `RPC_URL` | both | Overrides the RPC of `stakeKSKD`, `unstakeKSKD` and `getStakingInfo` only. |
+
+On the testnet, addresses and endpoints are built in and the mainnet-only variables have no effect.
+
+### Reading the results
+
+`getMarkets`, `getPosition` and `checkHealthFactor` mark every value they could not read: `status`, `gaps`, `priceSource` and `accountPriceSource` give the provenance, `null` means not read (never zero), and a result with an `error` key carries no data to act on. The full rules are in [AGENTS.md → Igra output semantics](AGENTS.md#igra-output-semantics).
+
+## Contract Addresses (Igra Galleon Testnet)
+
+Mainnet addresses are listed in AGENTS.md; `getProtocolInfo` returns the addresses of the configured network.
 
 | Contract | Address |
 |----------|---------|
@@ -101,6 +128,7 @@ Add to your MCP client (e.g. Claude Desktop `claude_desktop_config.json`):
 | UIPoolDataProvider | `0xbe38809914b552f295cD3e8dF2e77b3DA69cBC8b` |
 | RewardsController | `0x0eB9dc7DD4eDc2226a20093Ca0515D84b7529468` |
 | ActivityTracker | `0xa11FbfB7E69c3D8443335d30c5E6271bEE78b128` |
+| KaskadStrategy | `0x895016f79282D9A5C8faEA7FcB935310042fF836` |
 | EmissionManager | `0xcbcb1c3be7f32bf718b702f7b1700c36058edd8b` |
 | EmissionVault | `0x18E5d69862E088B1ca326ACf48615875DF1763Af` |
 | KaskadGovernor | `0xE89b59a211C4645150830Bc63c112d01eE47e888` |
@@ -181,9 +209,14 @@ The reserve list is not hardcoded: `getMarkets` and `getProtocolModes` read it f
 ```
 src/
 ├── abi/              # ABI JSON fragments from Foundry artifacts
-├── contracts.ts      # Addresses, token registry, dead pool list
-├── rpc.ts            # Raw JSON-RPC client (fetch-based, no ethers Provider)
+├── config.ts         # Network selection, env overrides, addresses, token registry, dead pool list, Igra timeouts
+├── contracts.ts      # Re-exports config.ts
+├── rpc.ts            # Raw JSON-RPC client at `latest` (fetch-based, no ethers Provider)
 ├── typed-contracts.ts # Typed wrappers (Pool, Oracle, ERC20, Governor, Rewards, etc.)
+├── read-state.ts     # status / gaps types and helpers of the Igra read tools
+├── igra-provider.ts  # Read-only provider: chain id check, block pinning, deadlines
+├── igra-prices.ts    # Signed price fetch, checks and updatePrice simulation
+├── igra-consumer.ts  # Wrapper simulations: signed reserve prices and account data; stored base check
 ├── index.ts          # MCP server + health HTTP endpoint
 ├── robinhood-config.ts   # Robinhood Chain constants, tool and RPC-method enums, read-only provider
 ├── robinhood-codec.ts    # Pure conversions, signed-price payload parsing, error type
@@ -192,16 +225,20 @@ src/
 └── tools/
     ├── getMarkets.ts
     ├── getPosition.ts
+    ├── checkHealthFactor.ts
     ├── getGovernanceParams.ts
     ├── getTokenomics.ts     # getEmissions + getUserRewards
     ├── getHistory.ts        # Subgraph queries
     ├── getProtocolInfo.ts
-    └── executeTransaction.ts # supply/borrow/repay/withdraw
+    ├── manageStaking.ts     # stakeKSKD/unstakeKSKD/getStakingInfo
+    ├── claimRewards.ts
+    ├── monitor.ts           # Standalone monitoring script, not an MCP tool
+    └── executeTransaction.ts # supply/borrow/repay/withdraw/setCollateral
 ```
 
 ## Maintenance Notes
 
 - **APY formula:** `currentLiquidityRate` from `getReserveData` is in RAY (1e27). `rate / 1e25 = APY%`. Do NOT multiply by seconds_per_year.
-- **Dead pools:** 7 deprecated reserve addresses from prior deploys are filtered from all output.
+- **Dead pools:** On the testnet, 7 deprecated reserve addresses from prior deploys are left out of `getMarkets` and `getPosition`. The mainnet list is empty.
 - **iKAS:** Native gas token. Balance via `provider.getBalance()`, not ERC20. WIKAS is the wrapped form used by the pool.
-- **Address updates:** After testnet redeploy, re-extract from dApp bundle (`/assets/index-*.js`) and update `src/contracts.ts`.
+- **Address updates:** After testnet redeploy, re-extract from dApp bundle (`/assets/index-*.js`) and update `src/config.ts`.
