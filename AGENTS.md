@@ -2,7 +2,7 @@
 
 Welcome to the Kaskad Lending integration guide for Agents. This document provides clear, **verified** examples of how you should collect protocol and user data, and how to execute on-chain transactions against the Aave V3 core contracts deployed on Igra.
 
-> **Network:** This MCP server is configured via `KASKAD_NETWORK` env var. Set to `mainnet` for Igra Mainnet (chain 38833), or `testnet` for Igra Galleon Testnet (chain 38836). Contract addresses and RPC are resolved automatically.
+> **Network:** This MCP server is configured via the `KASKAD_NETWORK` env var. `mainnet` selects Igra Mainnet (chain 38833); any other value, or none, selects Igra Galleon Testnet (chain 38836). On mainnet, `KASKAD_*` variables override the built-in RPC, addresses and endpoints; the README lists them under "Environment variables".
 
 ---
 
@@ -16,6 +16,7 @@ If you have the `kaskad-mcp` server connected, **use MCP tools instead of raw RP
 |------|---------|
 | `getMarkets` | All reserve APYs, TVL, utilization — replaces manual `getReserveData` loops |
 | `getPosition` | Wallet collateral/debt/health factor + stKSKD balance |
+| `checkHealthFactor` | Health factor against a threshold, with an alert level for monitoring loops |
 | `getGovernanceParams` | Live DAO-voted parameters (emission split, eligibility thresholds) |
 | `getEmissions` | Emission vault state, epoch timing, TWAL TVL |
 | `getUserRewards` | Claimable KSKD rewards for a wallet |
@@ -27,6 +28,110 @@ If you have the `kaskad-mcp` server connected, **use MCP tools instead of raw RP
 
 ---
 
+## Igra output semantics
+
+These rules cover `getMarkets`, `getPosition` and `checkHealthFactor` of the Igra server (`dist/index.js`). The Robinhood server follows its own rules, listed in its section below.
+
+### Price sources
+
+Every market and every position has a `priceSource`; `getPosition` and `checkHealthFactor` also report `accountPriceSource`.
+
+| Value | Meaning |
+|-------|---------|
+| `fresh-signed` | A price from the signed price service that the oracle accepted (`updatePrice`) and the pool used, in an `eth_call` simulation at the pinned block. Nothing is submitted on chain. `priceTimestamp` is the signing time (ISO 8601); `priceAgeSeconds` is the seconds since signing, never negative. |
+| `stored` | A price already on chain: the price oracle's `getAssetPrice`, or the price the pool reported in the simulation when it differs from the signed one. `priceTimestamp` and `priceAgeSeconds` are `null`. |
+| `unavailable` | No price was read. Every USD value of that market or position is `null`. |
+
+Signed prices are requested only with `KASKAD_NETWORK=mainnet` and chain id 38833. With another `KASKAD_CHAIN_ID` on mainnet, every market has `signedPriceError` `signed prices disabled: chain id <id>` and no gap is added. On testnet no signed price is requested: prices are `stored` or `unavailable` and `signedPriceError` is `null`.
+
+A signed price is used when the service returns exactly one entry for the asset's feed, the oracle's `validSigner` accepts its signer, it is at most 3600 s old and at most 300 s ahead of the server clock, `updatePrice` does not revert and the pool then reports that same price. `signedPriceError` names the check that failed, for example `signed price is too old`, `signed price signer is not authorized`, `wrapper rejected signed price: <reason>` or `signed price not applied` (the pool valued the asset at another price). A failure of the price service, the chain id check, the deployment check or the deadline applies to every asset.
+
+### `status` and `gaps`
+
+`status` is `available` when every value was read and `partial` when at least one was not, except `kskdPriceUSD` (see [`null`](#null)). Each other value that was not read is listed in `gaps` as `{ "field", "reason", "data"? }`: `reason` is the failure text (at most 300 characters, cut with `…`) and `data` is revert data when the call returned some. A stored read that reverted has the reason `contract call reverted: <reason>`: `Error("<message>")` for an `Error(string)` revert, `Panic(0x<code>)` for a `Panic(uint256)` revert, the error's name for an error this server knows, `custom error 0x<selector>` for another one; without revert data, the node's message (such as `execution reverted: <message>`), or `revert without data` when that message is only `execution reverted`.
+
+- `getMarkets`: each market has its own `status` and `gaps`. The top-level `status` is `partial` when any market is partial or no market is listed. `oracle.status` is `available`, `partial` or `unavailable` by how many markets have a `priceUSD`; `oracle.reason` joins the `priceUSD` reasons.
+- `getPosition`: `gaps` holds account-level gaps and each entry of `positions` has its own `gaps`; `status` is `partial` when any of them is non-empty. `positions` leaves out a reserve whose two balances were read as zero, unless its decimals were not read: that reserve is listed with a `decimals` gap and `supplied` and `borrowed` `null`.
+- `checkHealthFactor`: `gaps` holds the account gaps followed by every position gap, its reason prefixed with `<asset> (<address>): `.
+
+| `field` | Meaning |
+|---------|---------|
+| `accountData` | The stored account read failed: the price oracle base check (USD / 1e8) or the pool's `getUserAccountData` at `latest`; every account value is `null`. |
+| `borrowed` | The position's debt balance was not read; `borrowed` and `borrowedUSD` are `null`. |
+| `decimals` | Token decimals were not read; the token amounts and USD values of that market or position are `null`. |
+| `eligibility` | Emission eligibility was not read; the `eligibility` values are `null` or `n/a` and its `note` is `Eligibility unavailable`. |
+| `emissionAPY` | Rewards were not read (`pendingKSKDRewards` is `null`), the KSKD price was not read while `pendingKSKDRewards` is not `0`, `null` included (reason prefixed with `KSKD price: `), or `pendingKSKDRewards` is above `0` with total collateral zero; `netPositionAPYWithEmissions` is `null`. With `pendingKSKDRewards` `0` it equals `netPositionAPY`. |
+| `positionAPY` | `avgSupplyAPY` and `netPositionAPY` are `null` (account valuation or markets unavailable), or one position without market rates or a USD value is left out of them (reason prefixed with `<asset> (<address>): `): they are computed over the other positions, and are `null` when every held position is left out. A wallet without positions has `0` for both. |
+| `priceSource` | Chain 38833 only: the asset has no fresh signed price; the reason is its signed-path error and the price falls back to `stored` or `unavailable`. |
+| `priceUSD` | No on-chain price was read: the price oracle base check (USD / 1e8) or `getAssetPrice` failed, or the price was not positive; `priceSource` is `unavailable`. |
+| `reserve` | `getReserveData` failed; the APYs, totals and reserve factor of that market, or the balances of that position, are `null`. |
+| `signedAccountData` | Chain 38833 only: the account was not valued with signed prices; the reason lists `<asset>: <error>` per position, or holds the error alone when the wallet has no position (such as `no fresh signed prices to apply`), and the account falls back to `stored`. |
+| `stakedKSKD` | The stKSKD balance was not read; `staking.stakedKSKD` is `null`. |
+| `supplied` | The position's supply balance was not read; `supplied` and `suppliedUSD` are `null`. |
+| `symbol` | The token symbol was not read; `asset` holds the token address. |
+| `totalBorrowTokens` | The reserve's total debt was not read; the borrow totals, available liquidity and utilization are `null`. |
+| `totalSupplyTokens` | The reserve's total supply was not read; the supply totals, available liquidity and utilization are `null`. |
+
+### `null`
+
+`null` means the value was not read or does not apply. It never stands for zero: a value read as zero is `0`. A value computed from a `null` input is `null` too, except `avgSupplyAPY` and `netPositionAPY`, which leave out a position without market rates or a USD value and are `null` only when every held position is left out (see [`positionAPY`](#status-and-gaps)); `netPositionAPYWithEmissions` is `null` whenever `netPositionAPY` is. A value that was not read has a gap naming the cause, except `kskdPriceUSD`: it is always the price oracle's stored `getAssetPrice`, has no `priceSource`, and a failed read adds an `emissionAPY` gap only while `pendingKSKDRewards` is not `0`. These `null`s have no gap:
+
+- `priceTimestamp` and `priceAgeSeconds` of a price that is not `fresh-signed`;
+- `signedPriceError` of a `fresh-signed` market and of every market on testnet;
+- `eligibility.supplierEligibleSince` and `borrowerEligibleSince` when the strategy reports no start time;
+- `recommendedAction` of a `safe` or `no_position` result;
+- `kskdPriceUSD` when `pendingKSKDRewards` is `0` and the KSKD price was not read;
+- `oracle.reason` when every market has a price.
+
+### `accountPriceSource`
+
+It says how `totalCollateralUSD`, `totalDebtUSD`, `availableBorrowsUSD`, `ltv`, `liquidationThreshold` and `healthFactor` were valued:
+
+- `fresh-signed`: the pool's `getUserAccountData`, run through the UiDataProviderWrapper in an `eth_call` at the pinned block with the call's signed prices applied. Used only when every listed position is `fresh-signed` and the wrapper accepts all of their prices.
+- `stored`: the pool's `getUserAccountData` at `latest` with on-chain prices. On chain 38833 a `signedAccountData` gap says why the signed valuation was not used.
+- `unavailable`: neither read succeeded; every account value is `null` and an `accountData` gap says why.
+
+A position's `priceSource` can differ from `accountPriceSource`: positions are priced one by one, the account in one read. `healthFactor` is the pool's value truncated to 4 decimals, or `"∞"` when that value is above 1e12, which is how the pool reports an account without debt.
+
+### `checkHealthFactor` results
+
+| `alertLevel` | Condition |
+|--------------|-----------|
+| `critical` | `healthFactor` < 1.05 |
+| `danger` | 1.05 ≤ `healthFactor` < 1.2 |
+| `warning` | 1.2 ≤ `healthFactor` < `threshold` |
+| `safe` | `healthFactor` ≥ 1.2 and ≥ `threshold` |
+| `no_position` | `healthFactor` is `"∞"` (above 1e12, as for an account without debt) and `alert` is `false` |
+
+`alert` is `healthFactor < threshold`; `critical` and `danger` do not depend on `threshold`, so `alert` does not follow `alertLevel`. With threshold 1.01 a health factor of 1.03 is `critical` with `alert: false`; with threshold 1.1 a health factor of 1.06 is `danger` with `alert: true`. Read `alertLevel`, not `alert` alone.
+
+A result with an `error` key carries no health factor: do not act on it and do not read it as `safe`. Such results are normal tool content without `isError`:
+
+| `error` | Other keys | When |
+|---------|------------|------|
+| `Health factor unavailable: incomplete account valuation` | `details`: the account gaps | The account values were not read. |
+| `On-chain read failed` | `detail`, `rpc`, `data` when revert data exists | A read outside the gap rules failed, such as the reserve list. |
+| `Invalid Ethereum address` | `details`: the input | The address is not a valid address. |
+| `Threshold must be between 1.0 and 10.0` | `details`: `Got: <threshold>` | `threshold` is not a finite number, or is ≤ 1.0 or > 10; 1.0 itself is refused. An absent or `null` threshold is 1.5. A non-blank string is read as JavaScript's `Number()` reads it (`"2"` is 2, `"1e1"` is 10, `"0x2"` is 2); a blank string, a string that is not a finite number and any other non-number are refused. |
+| `Missing required parameter: address` | none | No `address` argument. |
+
+`getPosition` returns the same `Invalid Ethereum address`, `On-chain read failed` and `Missing required parameter: address` results. `getMarkets` returns `{ "error": "Market enumeration failed before pricing", "rpc", "detail" }` when the block number or the reserve list was not read. Only an exception inside the server is flagged `isError: true`, with `{ "error" }`.
+
+### Which block a value comes from
+
+A signed read checks the RPC chain id, pins the latest block once and sends each of its `eth_call`s at that block through a provider that allows only `eth_chainId`, `eth_blockNumber`, `eth_getBlockByNumber` and `eth_call`. Read at the pinned block:
+
+- the asset's feed (`getSourceOfAsset`), its `assetId` and `oracle`, `validSigner` and the `updatePrice` simulation;
+- the wrapper's `getReservesData` and `getUserAccountData` simulations, which give every `fresh-signed` price and the `fresh-signed` account values, and the deployment checks before them;
+- `BASE_CURRENCY` and `BASE_CURRENCY_UNIT` of the price oracle, checked before a `stored` price or account value is used (at a newly pinned block when the call has none);
+- emission eligibility (`userEpochState` and the uptime thresholds), through the same kind of provider; at `latest`, without the chain id check, when the call has no pinned block.
+
+Everything else is read at `latest` through `src/rpc.ts`, which does not check the chain id: the reserve list, `getReserveData`, decimals, symbols, token totals and balances, the stored `getAssetPrice`, the stored `getUserAccountData`, the stKSKD balance and rewards. One result can therefore combine the pinned block with later blocks. `blockNumber` in `getMarkets` is read at `latest` before pricing; it is not the pinned block.
+
+Limits: the price service request times out after 8 s, its response is capped at 1 MiB and redirects are refused; each signed read has 20 s in total; each RPC request times out after 10 s.
+
+---
+
 ## Network & Key Addresses
 
 Addresses below are resolved dynamically by the MCP server based on `KASKAD_NETWORK`. Call `getProtocolInfo()` to get live addresses for the active network.
@@ -34,18 +139,21 @@ Addresses below are resolved dynamically by the MCP server based on `KASKAD_NETW
 ### Igra Mainnet (chain 38833) — KASKAD_NETWORK=mainnet
 
 - **RPC URL:** `https://rpc.igralabs.com:8545`
-- **Subgraph Endpoint:** TBD (not yet deployed)
+- **Subgraph Endpoint:** `https://kaskad.live/subgraphs/name/igra-mainnet-aave-v3`
 - **Explorer:** `https://explorer.igralabs.com`
+- **Signed price service:** `https://nuntius.kaskad.live/prices`
 
 | Contract | Address |
 |----------|---------|
 | Pool Proxy (Aave V3) | `0x1Fc4f91E99eFDC90c4B2B8F69fE0b4BFd819a330` |
 | PoolAddressesProvider | `0x4e718714BF19c7BBcf402ecA92f971B8a65c716D` |
 | UiPoolDataProvider | `0xC76656F7dd9B155DaA57430cb5B5b97eAB64B4b5` |
+| UiDataProviderWrapper | `0x072f25f17f8b31a77e7B0e0E4ec10a3E1d75cd1e` |
 | PriceOracle | `0xcf5C2E2509e28a225115FD51Fad1a45c7E91A08A` |
 | KaskadGovernor | `0x89fB31943F1bF5f1FB0315283d915c9f4643f930` |
 | RewardsController | `0xf8dbB86662B63c4a8cF5a88D9517c22bD78C73dB` |
 | ActivityTracker | `0xBD305cA31Ea88dA80D7e5B48b965B004f6e1aB93` |
+| KaskadStrategy | `0x59d9E10B6e6e446A919Ed6d9aaE42178D1069307` |
 | EmissionManager | `0xCaA80C8222e8A239F40c4e72293E849772a230D6` |
 | EmissionVault | `0xBf30B72Ff8ad6bB4103A72272A2C3fa17194274b` |
 | stKSKD Vault | `0xC86764586f2cF1D1014B88E51956965C6d7db524` |
@@ -75,6 +183,7 @@ Addresses below are resolved dynamically by the MCP server based on `KASKAD_NETW
 | KaskadGovernor | `0xE89b59a211C4645150830Bc63c112d01eE47e888` |
 | RewardsController | `0x0eB9dc7DD4eDc2226a20093Ca0515D84b7529468` |
 | ActivityTracker | `0xa11FbfB7E69c3D8443335d30c5E6271bEE78b128` |
+| KaskadStrategy | `0x895016f79282D9A5C8faEA7FcB935310042fF836` |
 | EmissionManager | `0xcbcb1c3be7f32bf718b702f7b1700c36058edd8b` |
 | EmissionVault | `0x18E5d69862E088B1ca326ACf48615875DF1763Af` |
 | stKSKD Vault | `0xbA98cd5cC5E99058834072B3428de126b433d594` |
@@ -130,7 +239,7 @@ Reading its output:
 
 The Subgraph is the fastest way to get human-readable, aggregated metrics. We have fixed the Nginx proxy to allow any GraphQL IDE or native cURL request to successfully query the interface without strict CORS `Access-Control-Allow-Headers` rules blocking it.
 
-**Endpoint:** `https://testnet.kaskad.live/subgraphs/name/galleon-testnet-aave-v3`
+**Endpoint:** `https://testnet.kaskad.live/subgraphs/name/galleon-testnet-aave-v3` (testnet, used in the examples below); mainnet: `https://kaskad.live/subgraphs/name/igra-mainnet-aave-v3`.
 
 ### Example: Fetch Active Reserves
 ```bash
@@ -366,7 +475,7 @@ All parameters below are adjustable by DAO vote within the stated bounds only. *
 - Reduce any parameter below its contract-enforced floor
 - Distribute treasury assets without: governance proposal → 48h timelock → 24h challenge window → execution
 
-**stKSKD note:** The stKSKD vault is deployed at `0xbA98cd5cC5E99058834072B3428de126b433d594`. Staking KSKD grants governance eligibility (checked by `isEligibleBorrower`/`isEligibleSupplier` on the activity tracker). Borrowing against stKSKD as collateral is **not yet enabled** — do not model stKSKD as usable collateral.
+**stKSKD note:** The stKSKD vault is deployed at `0xC86764586f2cF1D1014B88E51956965C6d7db524` on mainnet and `0xbA98cd5cC5E99058834072B3428de126b433d594` on testnet. Staking KSKD grants governance eligibility (checked by `isEligibleBorrower`/`isEligibleSupplier` on the activity tracker). Borrowing against stKSKD as collateral is **not yet enabled** — do not model stKSKD as usable collateral.
 
 ---
 

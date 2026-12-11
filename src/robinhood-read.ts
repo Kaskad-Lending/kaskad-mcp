@@ -48,7 +48,7 @@ import type { HealthFactorView, SignedPriceUpdate } from "./robinhood-codec.js";
 
 const PROTOCOL = "Kaskad Protocol";
 const MAX_SIGNED_UPDATES = 64;
-const MAX_PRICE_RESPONSE_BYTES = 1_048_576;
+export const MAX_PRICE_RESPONSE_BYTES = 1_048_576;
 const CHAIN_ID_HEX = /^0x[0-9a-fA-F]{1,16}$/;
 const PRICE_NOTE =
   "Signed prices are applied inside an eth_call simulation at the pinned block and reported only when the on-chain oracle accepts them; this server never submits them.";
@@ -410,7 +410,7 @@ async function pinBlock(provider: ReadOnlyJsonRpcProvider): Promise<Pin> {
 }
 
 /** Response body as text; null once it exceeds `maxBytes`, with the rest left unread. */
-async function bodyText(response: Response, maxBytes: number): Promise<string | null> {
+export async function bodyText(response: Response, maxBytes: number): Promise<string | null> {
   if (response.body === null) return "";
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];

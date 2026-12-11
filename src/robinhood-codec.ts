@@ -280,14 +280,13 @@ export function resultDataOf(data: string): string | null {
   }
 }
 
-/** Rejects with Timeout when `work` has not settled within `ms`. */
-export function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+const robinhoodTimeout = (): Error => new RobinhoodReadError(RobinhoodErrorCode.Timeout, "Robinhood read timed out");
+
+/** Rejects with `timeoutError()` (a Robinhood Timeout by default) when `work` has not settled within `ms`. */
+export function withDeadline<T>(work: Promise<T>, ms: number, timeoutError: () => Error = robinhoodTimeout): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new RobinhoodReadError(RobinhoodErrorCode.Timeout, "Robinhood read timed out")),
-      ms
-    );
+    timer = setTimeout(() => reject(timeoutError()), ms);
   });
   return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
 }
